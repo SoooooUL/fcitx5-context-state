@@ -2,6 +2,7 @@
 Description=Per-context Chinese/English input state for fcitx5 (niri)
 After=graphical-session.target
 PartOf=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

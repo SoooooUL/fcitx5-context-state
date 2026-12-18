@@ -634,6 +634,7 @@ static int compute_context(long long win_id, Context *out) {
 static Context cur_ctx;
 static int cur_valid = 0;
 static int ctx_ready = 0;
+static int fcitx_lost = 0;
 static int expected_zh = 0;
 static int64_t ctx_deadline = 0;
 static int64_t ignore_until = 0;
@@ -700,7 +701,6 @@ static int restore_context(int64_t now) {
         else {
             int eff = fcitx_effective();
             if (eff < 0) {
-                if (now > ctx_deadline + 2000) { ctx_ready = 1; return 0; }
                 ctx_deadline = now + 150;
                 return 0;
             }
@@ -713,7 +713,6 @@ static int restore_context(int64_t now) {
     (void)have;
     int eff = fcitx_effective();
     if (eff < 0) {
-        if (now > ctx_deadline + 2000) { ctx_ready = 1; return 0; }
         ctx_deadline = now + 150;
         return 0;
     }
@@ -728,6 +727,7 @@ static int restore_context(int64_t now) {
     expected_zh = desired;
     ignore_until = now + IGNORE_AFTER_APPLY_MS;
     ctx_ready = 1;
+    fcitx_lost = 0;
     return 0;
 }
 
@@ -737,9 +737,21 @@ static void daemon_tick(int64_t now) {
         if (now >= ctx_deadline) restore_context(now);
         return;
     }
-    if (now <= ignore_until) return;
     int eff = fcitx_effective();
-    if (eff < 0) return;
+    if (eff < 0) {
+        fcitx_lost = 1;
+        return;
+    }
+    if (fcitx_lost) {
+        fcitx_lost = 0;
+        ctx_ready = 0;
+        restore_attempts = 0;
+        ctx_deadline = now;
+        dbg("fcitx5 is back, restoring %s", cur_ctx.key);
+        restore_context(now);
+        return;
+    }
+    if (now <= ignore_until) return;
     if (eff != expected_zh) {
         dbg("user toggled %s -> %s", cur_ctx.key, eff ? "zh" : "en");
         if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY)
