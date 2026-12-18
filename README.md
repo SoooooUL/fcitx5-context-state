@@ -10,6 +10,7 @@ fcitx5 自带的 `ShareInputState` 只在程序存活期间有效，程序退出
 - 终端窗口（按进程 `/proc/<pid>/exe` 判断，不依赖 `app_id`，因此 `kitty --class omp` 也被识别为 kitty）：
   - 前台进程是 shell（bash/zsh/fish 等）：`win:<窗口 id>:shell`，**只保存在内存**，新终端窗口始终使用默认英文，不写盘。
   - 前台进程是 TUI（如 `omp`、`nvim`）：`term:<终端>:<前台程序>`，持久化，例如 `term:kitty:omp`。这样在 TUI 中切中文不会污染普通终端窗口，下次重新打开同样的 TUI 也能恢复中文。
+- Layer-shell 浮层（如 Noctalia 的启动器/面板，`keyboard_interactivity=Exclusive`）：`overlay:<namespace>`，只保存在内存，默认英文；关闭浮层后恢复原来的窗口上下文，不会继承打开前的程序状态。
 
 ## 依赖
 
@@ -70,4 +71,4 @@ systemctl --user restart fcitx5-context-state
 }
 ```
 
-同一个 `app_id` 的普通应用窗口共享状态；tmux/screen 等终端复用器会被整体识别为一个 TUI 进程，不会细分到 pane。焦点切换与 fcitx5 的状态同步存在短暂时序，守护进程会在轮询中纠正。
+同一个 `app_id` 的普通应用窗口共享状态；tmux/screen 等终端复用器会被整体识别为一个 TUI 进程，不会细分到 pane。焦点切换与 fcitx5 的状态同步存在短暂时序，守护进程会在轮询中纠正。在浮层里手动切到中文会在本次会话内记住；重启守护进程后浮层恢复默认英文。

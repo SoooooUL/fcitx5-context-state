@@ -406,6 +406,38 @@ static int niri_initial_windows(void) {
     return rc;
 }
 
+/* Find a keyboard-focused layer-shell overlay (launcher, panel, menu, etc.).
+ * Returns 0 and stores its namespace if one is present. */
+static int niri_focused_overlay(char *out, size_t outsz) {
+    char *line = NULL;
+    if (niri_request("Layers", &line) < 0) return -1;
+    json_object *root = json_tokener_parse(line);
+    free(line);
+    if (!root) return -1;
+    int rc = -1;
+    json_object *ok = NULL, *layers = NULL;
+    if (json_object_object_get_ex(root, "Ok", &ok) &&
+        json_object_object_get_ex(ok, "Layers", &layers) &&
+        json_object_is_type(layers, json_type_array)) {
+        size_t n = json_object_array_length(layers);
+        for (size_t i = 0; i < n; i++) {
+            json_object *l = json_object_array_get_idx(layers, i);
+            json_object *ki = NULL, *ns = NULL;
+            if (!json_object_object_get_ex(l, "keyboard_interactivity", &ki) ||
+                !ki || !json_object_is_type(ki, json_type_string)) continue;
+            if (strcmp(json_object_get_string(ki), "Exclusive") != 0) continue;
+            if (!json_object_object_get_ex(l, "namespace", &ns) ||
+                !ns || !json_object_is_type(ns, json_type_string)) continue;
+            const char *name = json_object_get_string(ns);
+            if (!name || !name[0]) continue;
+            snprintf(out, outsz, "%s", name);
+            rc = 0;
+        }
+    }
+    json_object_put(root);
+    return rc;
+}
+
 /* ---------- /proc (only walk the focused terminal's descendants) ---------- */
 typedef struct {
     int pid, ppid, pgrp, tpgid;
@@ -548,7 +580,7 @@ static const char *const shell_apps[] = {
     "ysh", "pwsh", "ssh", "mosh", NULL
 };
 
-enum ContextKind { CTX_NONE = 0, CTX_SHELL = 1, CTX_PERSIST = 2 };
+enum ContextKind { CTX_NONE = 0, CTX_SHELL = 1, CTX_PERSIST = 2, CTX_OVERLAY = 3 };
 
 typedef struct {
     char key[KEY_LEN];
@@ -641,10 +673,25 @@ static void recompute_focused(int64_t now) {
     if (cr == 0) set_context(&c, now);
 }
 
+static void make_overlay_context(const char *ns, Context *out) {
+    memset(out, 0, sizeof(*out));
+    snprintf(out->key, sizeof(out->key), "overlay:%s", ns);
+    snprintf(out->app_id, sizeof(out->app_id), "%s", ns);
+    out->kind = CTX_OVERLAY;
+}
+
+static void check_overlay(int64_t now) {
+    char ns[256] = "";
+    if (niri_focused_overlay(ns, sizeof(ns)) != 0) return;
+    Context c;
+    make_overlay_context(ns, &c);
+    set_context(&c, now);
+}
+
 static int restore_context(int64_t now) {
     if (!cur_valid) return 0;
     int desired = 0, have = 0;
-    if (cur_ctx.kind == CTX_SHELL) {
+    if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY) {
         if (map_get(memory_keys, nmem, cur_ctx.key, &desired)) have = 1;
         else { desired = 0; have = 1; map_set(memory_keys, &nmem, cur_ctx.key, desired); }
     } else {
@@ -695,7 +742,7 @@ static void daemon_tick(int64_t now) {
     if (eff < 0) return;
     if (eff != expected_zh) {
         dbg("user toggled %s -> %s", cur_ctx.key, eff ? "zh" : "en");
-        if (cur_ctx.kind == CTX_SHELL)
+        if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY)
             map_set(memory_keys, &nmem, cur_ctx.key, eff);
         else {
             map_set(persist, &npersist, cur_ctx.key, eff);
@@ -753,15 +800,15 @@ static void handle_event_line(const char *line, int64_t now) {
             }
         }
     } else if (json_object_object_get_ex(root, "WindowFocusChanged", &v)) {
-        if (v && json_object_is_type(v, json_type_null)) {
+        json_object *idv = NULL;
+        if (v && json_object_is_type(v, json_type_object) &&
+            json_object_object_get_ex(v, "id", &idv) &&
+            idv && json_object_is_type(idv, json_type_int)) {
+            focused_id = json_object_get_int64(idv);
+            recompute_focused(now);
+        } else {
             focused_id = -1;
-            /* layer surfaces / overlays: keep current context, don't clobber */
-        } else if (v && json_object_is_type(v, json_type_object)) {
-            json_object *idv = NULL;
-            if (json_object_object_get_ex(v, "id", &idv)) {
-                focused_id = json_object_get_int64(idv);
-                recompute_focused(now);
-            }
+            check_overlay(now);
         }
     }
     json_object_put(root);
@@ -809,6 +856,8 @@ static int run_daemon(void) {
     int64_t now = now_ms();
     recompute_focused(now);
 
+    check_overlay(now);
+    int64_t next_overlay_check = 0;
     char rbuf[65536];
     size_t rlen = 0;
     for (;;) {
@@ -849,6 +898,10 @@ static int run_daemon(void) {
             return 1;
         }
         if (focused_id >= 0) recompute_focused(now);
+        else if (now >= next_overlay_check) {
+            next_overlay_check = now + 150;
+            check_overlay(now);
+        }
         daemon_tick(now);
     }
 }
@@ -858,14 +911,26 @@ static int cmd_context(long long wanted_id) {
     if (niri_find_socket() < 0) { fprintf(stderr, "niri socket not found\n"); return 1; }
     if (niri_initial_windows() < 0) { fprintf(stderr, "niri Windows failed\n"); return 1; }
     long long id = wanted_id >= 0 ? wanted_id : focused_id;
-    if (id < 0) { fprintf(stderr, "no focused window\n"); return 1; }
+    if (id < 0) {
+        char ns[256] = "";
+        if (niri_focused_overlay(ns, sizeof(ns)) == 0) {
+            Context c;
+            make_overlay_context(ns, &c);
+            printf("window=- app_id=%s pid=0\n", c.app_id);
+            printf("context=%s kind=overlay(内存,默认英文)\n", c.key);
+            return 0;
+        }
+        fprintf(stderr, "no focused window\n");
+        return 1;
+    }
     Context c;
     int cr = compute_context(id, &c);
     if (cr == -2) { fprintf(stderr, "window %lld foreground process not detected yet\n", id); return 1; }
     if (cr != 0) { fprintf(stderr, "window %lld not found\n", id); return 1; }
     printf("window=%lld app_id=%s pid=%ld\n", id, c.app_id, c.pid);
     printf("context=%s kind=%s term=%s fg=%s\n", c.key,
-           c.kind == CTX_SHELL ? "shell(内存,默认英文)" : "persistent",
+           c.kind == CTX_SHELL ? "shell(内存,默认英文)" :
+           c.kind == CTX_OVERLAY ? "overlay(内存,默认英文)" : "persistent",
            c.term[0] ? c.term : "-", c.fg[0] ? c.fg : "-");
     return 0;
 }

@@ -18,6 +18,7 @@ install: fcitx5-context-state
 	install -Dm644 fcitx5-context-state.service $(DESTDIR)$(UNITDIR)/fcitx5-context-state.service
 	-systemctl --user daemon-reload
 	-systemctl --user enable --now fcitx5-context-state.service
+	-systemctl --user try-restart fcitx5-context-state.service
 
 clean:
 	rm -f fcitx5-context-state
