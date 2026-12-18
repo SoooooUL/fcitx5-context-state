@@ -1103,11 +1103,10 @@ static void daemon_tick(int64_t now) {
     if (icrc == 0 && strcmp(ic, expected_ic) != 0) {
         dbg("focused IC changed (%s -> %s), current im=%s", expected_ic, ic, cur_im);
         snprintf(expected_ic, sizeof(expected_ic), "%s", ic);
-        if (strcmp(cur_im, expected_im) != 0 &&
-            strcmp(expected_im, en_im) != 0 &&
-            strcmp(cur_im, en_im) == 0) {
-            /* A newly focused app/text field starts inactive (English) even
-             * though this context wants an active IME: apply the saved state again. */
+        if (strcmp(cur_im, expected_im) != 0) {
+            /* A newly focused app/text field can start with any default IME
+             * (e.g. active Chinese on XWayland games): re-apply the saved state. */
+            dbg("IC changed and current im differs, restoring %s", cur_ctx.key);
             ctx_ready = 0;
             restore_attempts = 0;
             ctx_deadline = now;
@@ -1116,6 +1115,7 @@ static void daemon_tick(int64_t now) {
         }
     }
     if (now <= ignore_until) return;
+    if (icrc == 0 && ic[0] == 0) return;
     if (strcmp(cur_im, expected_im) != 0) {
         char st[128];
         canonical_state(cur_im, st, sizeof(st));
