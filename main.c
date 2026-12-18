@@ -1,0 +1,904 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <json-c/json.h>
+#include <systemd/sd-bus.h>
+
+#define SVC  "org.fcitx.Fcitx5"
+#define PATH "/controller"
+#define IFACE "org.fcitx.Fcitx.Controller1"
+#define MAX_WINS 256
+#define MAX_KEYS 1024
+#define KEY_LEN 256
+#define RESTORE_DELAY_MS 100
+#define IGNORE_AFTER_APPLY_MS 350
+
+static int debug_enabled = 0;
+static const char *zh_im = "rime";
+static const char *en_im = "keyboard-us";
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void dbg(const char *fmt, ...) {
+    if (!debug_enabled) return;
+    va_list ap;
+    va_start(ap, fmt);
+    fprintf(stderr, "[fcitx5-context-state] ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+typedef struct {
+    long long id;
+    char app_id[256];
+    long pid;
+} Win;
+
+static Win wins[MAX_WINS];
+static int nwins = 0;
+static long long focused_id = -1;
+
+static Win *win_find(long long id) {
+    for (int i = 0; i < nwins; i++) if (wins[i].id == id) return &wins[i];
+    return NULL;
+}
+
+static void win_update_from_json(json_object *w) {
+    if (!w || !json_object_is_type(w, json_type_object)) return;
+    json_object *v = NULL;
+    long long id = -1;
+    if (json_object_object_get_ex(w, "id", &v)) id = json_object_get_int64(v);
+    if (id < 0) return;
+    Win *slot = win_find(id);
+    if (!slot) {
+        if (nwins >= MAX_WINS) return;
+        slot = &wins[nwins++];
+        memset(slot, 0, sizeof(*slot));
+        slot->id = id;
+    }
+    slot->app_id[0] = 0;
+    if (json_object_object_get_ex(w, "app_id", &v) && v && json_object_is_type(v, json_type_string))
+        snprintf(slot->app_id, sizeof(slot->app_id), "%s", json_object_get_string(v));
+    slot->pid = 0;
+    if (json_object_object_get_ex(w, "pid", &v) && v && json_object_is_type(v, json_type_int))
+        slot->pid = json_object_get_int(v);
+}
+
+static void win_remove(long long id) {
+    for (int i = 0; i < nwins; i++) {
+        if (wins[i].id == id) {
+            wins[i] = wins[nwins - 1];
+            nwins--;
+            return;
+        }
+    }
+}
+
+typedef struct {
+    char key[KEY_LEN];
+    int zh;
+} KeyState;
+
+static KeyState persist[MAX_KEYS];
+static int npersist = 0;
+static KeyState memory_keys[MAX_KEYS];
+static int nmem = 0;
+static char state_file[PATH_MAX];
+
+static int map_get(KeyState *m, int n, const char *key, int *zh) {
+    for (int i = 0; i < n; i++) if (strcmp(m[i].key, key) == 0) { *zh = m[i].zh; return 1; }
+    return 0;
+}
+
+static int map_set(KeyState *m, int *pn, const char *key, int zh) {
+    for (int i = 0; i < *pn; i++) {
+        if (strcmp(m[i].key, key) == 0) {
+            if (m[i].zh == zh) return 0;
+            m[i].zh = zh;
+            return 1;
+        }
+    }
+    if (*pn >= MAX_KEYS) return 0;
+    snprintf(m[*pn].key, KEY_LEN, "%s", key);
+    m[*pn].zh = zh;
+    (*pn)++;
+    return 1;
+}
+
+static void purge_mem_window(long long id) {
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "win:%lld:", id);
+    size_t plen = strlen(prefix);
+    int out = 0;
+    for (int i = 0; i < nmem; i++) {
+        if (strncmp(memory_keys[i].key, prefix, plen) == 0) continue;
+        if (out != i) memory_keys[out] = memory_keys[i];
+        out++;
+    }
+    nmem = out;
+}
+
+static void mkdirs_for_file(const char *path) {
+    char tmp[PATH_MAX];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    char *slash = strrchr(tmp, '/');
+    if (!slash) return;
+    *slash = 0;
+    char cmd[PATH_MAX * 2];
+    /* directories are only under user's state dir; simple mkdir -p */
+    snprintf(cmd, sizeof(cmd), "mkdir -p -- '%s' && chmod 700 -- '%s' 2>/dev/null", tmp, tmp);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+static void load_state(void) {
+    FILE *f = fopen(state_file, "r");
+    if (!f) return;
+    json_object *root = json_object_from_file(state_file);
+    fclose(f);
+    if (!root) return;
+    json_object *ctx = NULL;
+    if (json_object_object_get_ex(root, "contexts", &ctx) && ctx && json_object_is_type(ctx, json_type_object)) {
+        json_object_object_foreach(ctx, k, v) {
+            int zh = 0;
+            if (json_object_is_type(v, json_type_string)) {
+                const char *s = json_object_get_string(v);
+                zh = (strcmp(s, "zh") == 0 || strcmp(s, "rime") == 0);
+            } else if (json_object_is_type(v, json_type_boolean)) {
+                zh = json_object_get_boolean(v) ? 1 : 0;
+            }
+            map_set(persist, &npersist, k, zh);
+        }
+    }
+    json_object_put(root);
+}
+
+static void save_state(void) {
+    json_object *root = json_object_new_object();
+    json_object *ctx = json_object_new_object();
+    json_object_object_add(root, "version", json_object_new_int(1));
+    for (int i = 0; i < npersist; i++)
+        json_object_object_add(ctx, persist[i].key, json_object_new_string(persist[i].zh ? "zh" : "en"));
+    json_object_object_add(root, "contexts", ctx);
+    const char *data = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY);
+    if (!data) { json_object_put(root); return; }
+    char tmp[PATH_MAX + 32];
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%d", state_file, (int)getpid());
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0) {
+        size_t len = strlen(data);
+        size_t off = 0;
+        while (off < len) {
+            ssize_t n = write(fd, data + off, len - off);
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
+        fsync(fd);
+        close(fd);
+        rename(tmp, state_file);
+    }
+    json_object_put(root);
+}
+
+/* ---------- fcitx5 D-Bus ---------- */
+static sd_bus *bus = NULL;
+
+static void bus_close(void) {
+    if (bus) { sd_bus_flush_close_unref(bus); bus = NULL; }
+}
+static int bus_ensure(void) {
+    if (bus) return 0;
+    int r = sd_bus_open_user(&bus);
+    if (r < 0) { bus = NULL; return -1; }
+    return 0;
+}
+
+static int dbus_state(int *st) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        sd_bus_message *m = NULL;
+        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "State", &err, &m, NULL);
+        if (r >= 0) {
+            int32_t v = 0;
+            r = sd_bus_message_read(m, "i", &v);
+            sd_bus_message_unref(m);
+            sd_bus_error_free(&err);
+            if (r >= 0) { *st = v; return 0; }
+        } else {
+            sd_bus_error_free(&err);
+            sd_bus_message_unref(m);
+        }
+        bus_close();
+    }
+    return -1;
+}
+
+static int dbus_im(char *out, size_t outsz) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        sd_bus_message *m = NULL;
+        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "CurrentInputMethod", &err, &m, NULL);
+        if (r >= 0) {
+            const char *s = NULL;
+            r = sd_bus_message_read(m, "s", &s);
+            if (r >= 0 && s) snprintf(out, outsz, "%s", s);
+            sd_bus_message_unref(m);
+            sd_bus_error_free(&err);
+            if (r >= 0 && s) return 0;
+        } else {
+            sd_bus_error_free(&err);
+            sd_bus_message_unref(m);
+        }
+        bus_close();
+    }
+    return -1;
+}
+
+static int dbus_set_im(const char *im) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "SetCurrentIM", &err, NULL, "s", im);
+        sd_bus_error_free(&err);
+        if (r >= 0) return 0;
+        bus_close();
+    }
+    return -1;
+}
+
+static int dbus_noarg(const char *member) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, member, &err, NULL, NULL);
+        sd_bus_error_free(&err);
+        if (r >= 0) return 0;
+        bus_close();
+    }
+    return -1;
+}
+
+static int fcitx_effective(void) {
+    int st = 0;
+    char im[128] = "";
+    if (dbus_state(&st) < 0) return -1;
+    if (dbus_im(im, sizeof(im)) < 0) return -1;
+    if (st == 2 && im[0] && strcmp(im, en_im) != 0) return 1;
+    return 0;
+}
+
+static int fcitx_apply(int zh) {
+    if (zh) {
+        dbus_set_im(zh_im);
+        int st = 0;
+        if (dbus_state(&st) == 0 && st != 2) dbus_noarg("Activate");
+    } else {
+        dbus_set_im(en_im);
+        int st = 0;
+        if (dbus_state(&st) == 0 && st == 2) dbus_noarg("Deactivate");
+    }
+    int eff = fcitx_effective();
+    return (eff == zh) ? 0 : -1;
+}
+
+/* ---------- niri IPC ---------- */
+static char niri_socket[PATH_MAX];
+
+static int niri_find_socket(void) {
+    const char *env = getenv("NIRI_SOCKET");
+    if (env && env[0] && access(env, F_OK) == 0) {
+        snprintf(niri_socket, sizeof(niri_socket), "%s", env);
+        return 0;
+    }
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt) rt = "/run/user/1000";
+    glob_t g;
+    memset(&g, 0, sizeof(g));
+    char pat[PATH_MAX];
+    snprintf(pat, sizeof(pat), "%s/niri.wayland-*.sock", rt);
+    if (glob(pat, 0, NULL, &g) == 0 && g.gl_pathc > 0) {
+        snprintf(niri_socket, sizeof(niri_socket), "%s", g.gl_pathv[g.gl_pathc - 1]);
+        globfree(&g);
+        return 0;
+    }
+    globfree(&g);
+    return -1;
+}
+
+static int unix_connect_path(const char *path) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(sa.sun_path)) { close(fd); return -1; }
+    strcpy(sa.sun_path, path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int niri_request(const char *req, char **reply_line) {
+    int fd = unix_connect_path(niri_socket);
+    if (fd < 0) return -1;
+    struct timeval tv = { 2, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    char line[64];
+    snprintf(line, sizeof(line), "\"%s\"\n", req);
+    if (write(fd, line, strlen(line)) < 0) { close(fd); return -1; }
+    size_t cap = 65536, len = 0;
+    char *buf = malloc(cap);
+    if (!buf) { close(fd); return -1; }
+    for (;;) {
+        if (len + 4096 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) { free(buf); close(fd); return -1; }
+            buf = nb;
+        }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n <= 0) break;
+        len += (size_t)n;
+        if (memchr(buf, '\n', len)) break;
+    }
+    close(fd);
+    if (len == 0) { free(buf); return -1; }
+    char *nl = memchr(buf, '\n', len);
+    if (nl) *nl = 0; else buf[len] = 0;
+    *reply_line = buf;
+    return 0;
+}
+
+static void populate_windows_from_array(json_object *arr) {
+    if (!arr || !json_object_is_type(arr, json_type_array)) return;
+    nwins = 0;
+    focused_id = -1;
+    size_t n = json_object_array_length(arr);
+    for (size_t i = 0; i < n; i++) {
+        json_object *w = json_object_array_get_idx(arr, i);
+        win_update_from_json(w);
+        json_object *v = NULL;
+        if (json_object_object_get_ex(w, "is_focused", &v) && json_object_get_boolean(v)) {
+            json_object *idv = NULL;
+            if (json_object_object_get_ex(w, "id", &idv)) focused_id = json_object_get_int64(idv);
+        }
+    }
+}
+
+static int niri_initial_windows(void) {
+    char *line = NULL;
+    if (niri_request("Windows", &line) < 0) return -1;
+    json_object *root = json_tokener_parse(line);
+    free(line);
+    if (!root) return -1;
+    int rc = -1;
+    json_object *ok = NULL, *winsv = NULL;
+    if (json_object_object_get_ex(root, "Ok", &ok) &&
+        json_object_object_get_ex(ok, "Windows", &winsv)) {
+        populate_windows_from_array(winsv);
+        rc = 0;
+    }
+    json_object_put(root);
+    return rc;
+}
+
+/* ---------- /proc (only walk the focused terminal's descendants) ---------- */
+typedef struct {
+    int pid, ppid, pgrp, tpgid;
+    long tty_nr;
+    char comm[64];
+} Proc;
+
+static int read_proc_stat(int pid, Proc *p) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[1024];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *lp = strchr(buf, '(');
+    char *rp = strrchr(buf, ')');
+    if (!lp || !rp || rp <= lp) return -1;
+    memset(p, 0, sizeof(*p));
+    p->pid = pid;
+    size_t clen = (size_t)(rp - lp - 1);
+    if (clen >= sizeof(p->comm)) clen = sizeof(p->comm) - 1;
+    memcpy(p->comm, lp + 1, clen);
+    p->comm[clen] = 0;
+    char state = 0;
+    int session = 0;
+    if (sscanf(rp + 2, "%c %d %d %d %ld %d", &state, &p->ppid, &p->pgrp, &session, &p->tty_nr, &p->tpgid) < 6)
+        return -1;
+    return 0;
+}
+
+static int proc_comm_name(int pid, char *out, size_t outsz) {
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    char buf[128];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = 0;
+    char *nl = strpbrk(buf, "\r\n");
+    if (nl) *nl = 0;
+    snprintf(out, outsz, "%s", buf);
+    return 0;
+}
+
+static int proc_exe_name(int pid, char *out, size_t outsz) {
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/%d/exe", pid);
+    char target[PATH_MAX];
+    ssize_t n = readlink(link, target, sizeof(target) - 1);
+    if (n > 0) {
+        target[n] = 0;
+        char *base = strrchr(target, '/');
+        snprintf(out, outsz, "%s", base ? base + 1 : target);
+        return 0;
+    }
+    return proc_comm_name(pid, out, outsz);
+}
+
+static int collect_children(int parent, int *out, int max_out) {
+    int count = 0;
+    char tdir[64];
+    snprintf(tdir, sizeof(tdir), "/proc/%d/task", parent);
+    DIR *d = opendir(tdir);
+    if (!d) return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && count < max_out) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char cpath[128];
+        snprintf(cpath, sizeof(cpath), "/proc/%d/task/%s/children", parent, de->d_name);
+        FILE *f = fopen(cpath, "r");
+        if (!f) continue;
+        int c;
+        while (count < max_out && fscanf(f, "%d", &c) == 1) out[count++] = c;
+        fclose(f);
+    }
+    closedir(d);
+    return count;
+}
+
+static int find_fg_process(int winpid, char *comm_out, size_t commsz, char *exe_out, size_t exesz) {
+    Proc list[256];
+    int n = 0;
+    int queue[256];
+    int qh = 0, qt = 0;
+    if (qt < 256) queue[qt++] = winpid;
+    while (qh < qt && n < 256) {
+        int parent = queue[qh++];
+        int kids[64];
+        int nk = collect_children(parent, kids, 64);
+        for (int i = 0; i < nk && qt < 256 && n < 256; i++) {
+            int c = kids[i];
+            bool dup = false;
+            for (int k = 0; k < qt; k++) if (queue[k] == c) { dup = true; break; }
+            if (dup) continue;
+            queue[qt++] = c;
+            Proc p;
+            if (read_proc_stat(c, &p) == 0) list[n++] = p;
+        }
+    }
+    int best = -1;
+    for (int i = 0; i < n; i++) {
+        if (list[i].tty_nr > 0 && list[i].tpgid > 0 && list[i].pgrp == list[i].tpgid) {
+            if (best < 0 || list[i].pgrp == list[i].pid) best = i;
+        }
+    }
+    if (best < 0) {
+        for (int i = 0; i < n; i++) {
+            if (list[i].tty_nr > 0) { best = i; break; }
+        }
+    }
+    if (best < 0) return -1;
+    snprintf(comm_out, commsz, "%s", list[best].comm);
+    if (proc_exe_name(list[best].pid, exe_out, exesz) != 0) snprintf(exe_out, exesz, "%s", comm_out);
+    return 0;
+}
+
+static int in_list(const char *s, const char *const *list) {
+    if (!s || !s[0]) return 0;
+    for (int i = 0; list[i]; i++) if (strcmp(s, list[i]) == 0) return 1;
+    return 0;
+}
+
+static const char *const terminal_apps[] = {
+    "kitty", "alacritty", "foot", "footclient", "wezterm", "wezterm-gui",
+    "ghostty", "konsole", "gnome-terminal-server", "gnome-terminal", "xterm",
+    "urxvt", "rxvt", "st", "tilix", "terminology", "contour", "blackbox",
+    "ptyxis", "kgx", "sakura", "qterminal", "lxterminal", "xfce4-terminal",
+    "mate-terminal", "terminator", "guake", "tilda", "cool-retro-term",
+    "hyper", "warp", "io.elementary.terminal", "com.raggesilver.BlackBox", NULL
+};
+
+static const char *const shell_apps[] = {
+    "sh", "bash", "zsh", "fish", "dash", "ash", "ksh", "mksh", "pdksh",
+    "tcsh", "csh", "nush", "nu", "elvish", "ion", "xonsh", "oil", "osh",
+    "ysh", "pwsh", "ssh", "mosh", NULL
+};
+
+enum ContextKind { CTX_NONE = 0, CTX_SHELL = 1, CTX_PERSIST = 2 };
+
+typedef struct {
+    char key[KEY_LEN];
+    int kind;
+    char app_id[256];
+    char term[128];
+    char fg[128];
+    long pid;
+} Context;
+
+static int compute_context(long long win_id, Context *out) {
+    memset(out, 0, sizeof(*out));
+    Win *w = win_find(win_id);
+    if (!w) return -1;
+    snprintf(out->app_id, sizeof(out->app_id), "%s", w->app_id);
+    out->pid = w->pid;
+    char wcomm[64] = "";
+    if (w->pid > 0) proc_comm_name((int)w->pid, wcomm, sizeof(wcomm));
+    char wexe[128] = "";
+    if (w->pid > 0 && proc_exe_name((int)w->pid, wexe, sizeof(wexe)) != 0) wexe[0] = 0;
+    if (!wexe[0]) snprintf(wexe, sizeof(wexe), "%s", wcomm);
+    int is_term = in_list(wexe, terminal_apps) || in_list(wcomm, terminal_apps) ||
+                  in_list(w->app_id, terminal_apps);
+    if (is_term) {
+        char term[128];
+        snprintf(term, sizeof(term), "%s", wexe[0] ? wexe : (wcomm[0] ? wcomm : w->app_id));
+        char fg_comm[128] = "", fg_exe[128] = "";
+        if (w->pid <= 0 || find_fg_process((int)w->pid, fg_comm, sizeof(fg_comm), fg_exe, sizeof(fg_exe)) != 0)
+            return -2;
+        const char *fg = fg_exe[0] ? fg_exe : fg_comm;
+        if (in_list(fg, shell_apps) || in_list(fg_comm, shell_apps)) {
+            snprintf(out->term, sizeof(out->term), "%s", term);
+            snprintf(out->fg, sizeof(out->fg), "shell");
+            snprintf(out->key, sizeof(out->key), "win:%lld:shell", win_id);
+            out->kind = CTX_SHELL;
+        } else {
+            snprintf(out->term, sizeof(out->term), "%s", term);
+            snprintf(out->fg, sizeof(out->fg), "%s", fg);
+            snprintf(out->key, sizeof(out->key), "term:%s:%s", term, fg);
+            out->kind = CTX_PERSIST;
+        }
+    } else {
+        const char *id = w->app_id[0] ? w->app_id : (wexe[0] ? wexe : wcomm);
+        snprintf(out->key, sizeof(out->key), "app:%s", id ? id : "unknown");
+        out->kind = CTX_PERSIST;
+    }
+    return 0;
+}
+
+/* ---------- daemon state ---------- */
+static Context cur_ctx;
+static int cur_valid = 0;
+static int ctx_ready = 0;
+static int expected_zh = 0;
+static int64_t ctx_deadline = 0;
+static int64_t ignore_until = 0;
+static int restore_attempts = 0;
+
+static void set_context(const Context *ctx, int64_t now) {
+    if (cur_valid && strcmp(cur_ctx.key, ctx->key) == 0 && cur_ctx.kind == ctx->kind) {
+        cur_ctx = *ctx;
+        return;
+    }
+    if (cur_valid)
+        dbg("context change: %s -> %s (app=%s term=%s fg=%s)", cur_ctx.key, ctx->key, ctx->app_id, ctx->term, ctx->fg);
+    else
+        dbg("context: %s (app=%s term=%s fg=%s)", ctx->key, ctx->app_id, ctx->term, ctx->fg);
+    cur_ctx = *ctx;
+    cur_valid = 1;
+    ctx_ready = 0;
+    restore_attempts = 0;
+    ctx_deadline = now + RESTORE_DELAY_MS;
+}
+
+static void clear_context(void) {
+    cur_valid = 0;
+    ctx_ready = 0;
+    cur_ctx.key[0] = 0;
+}
+
+static void recompute_focused(int64_t now) {
+    if (focused_id < 0) return;
+    Win *fw = win_find(focused_id);
+    if (!fw) {
+        dbg("focused window %lld not in map yet (nwins=%d)", focused_id, nwins);
+        return;
+    }
+    Context c;
+    int cr = compute_context(focused_id, &c);
+    if (cr == 0) set_context(&c, now);
+}
+
+static int restore_context(int64_t now) {
+    if (!cur_valid) return 0;
+    int desired = 0, have = 0;
+    if (cur_ctx.kind == CTX_SHELL) {
+        if (map_get(memory_keys, nmem, cur_ctx.key, &desired)) have = 1;
+        else { desired = 0; have = 1; map_set(memory_keys, &nmem, cur_ctx.key, desired); }
+    } else {
+        if (map_get(persist, npersist, cur_ctx.key, &desired)) have = 1;
+        else if (map_get(memory_keys, nmem, cur_ctx.key, &desired)) have = 1;
+        else {
+            int eff = fcitx_effective();
+            if (eff < 0) {
+                if (now > ctx_deadline + 2000) { ctx_ready = 1; return 0; }
+                ctx_deadline = now + 150;
+                return 0;
+            }
+            desired = eff;
+            map_set(persist, &npersist, cur_ctx.key, desired);
+            save_state();
+            have = 1;
+        }
+    }
+    (void)have;
+    int eff = fcitx_effective();
+    if (eff < 0) {
+        if (now > ctx_deadline + 2000) { ctx_ready = 1; return 0; }
+        ctx_deadline = now + 150;
+        return 0;
+    }
+    dbg("restore %s -> %s (current %s)", cur_ctx.key, desired ? "zh" : "en", eff ? "zh" : "en");
+    if (eff != desired) fcitx_apply(desired);
+    int after = fcitx_effective();
+    if (after != desired && restore_attempts < 4) {
+        restore_attempts++;
+        ctx_deadline = now + 120;
+        return 0;
+    }
+    expected_zh = desired;
+    ignore_until = now + IGNORE_AFTER_APPLY_MS;
+    ctx_ready = 1;
+    return 0;
+}
+
+static void daemon_tick(int64_t now) {
+    if (!cur_valid) return;
+    if (!ctx_ready) {
+        if (now >= ctx_deadline) restore_context(now);
+        return;
+    }
+    if (now <= ignore_until) return;
+    int eff = fcitx_effective();
+    if (eff < 0) return;
+    if (eff != expected_zh) {
+        dbg("user toggled %s -> %s", cur_ctx.key, eff ? "zh" : "en");
+        if (cur_ctx.kind == CTX_SHELL)
+            map_set(memory_keys, &nmem, cur_ctx.key, eff);
+        else {
+            map_set(persist, &npersist, cur_ctx.key, eff);
+            save_state();
+        }
+        expected_zh = eff;
+    }
+}
+
+/* ---------- event stream ---------- */
+static void handle_event_line(const char *line, int64_t now) {
+    json_object *root = json_tokener_parse(line);
+    if (!root) return;
+    json_object *v = NULL;
+    if (json_object_object_get_ex(root, "WindowsChanged", &v)) {
+        json_object *arr = NULL;
+        if (json_object_object_get_ex(v, "windows", &arr)) {
+            populate_windows_from_array(arr);
+            recompute_focused(now);
+        }
+    } else if (json_object_object_get_ex(root, "WindowOpenedOrChanged", &v)) {
+        json_object *w = NULL;
+        if (json_object_object_get_ex(v, "window", &w)) {
+            long long id = -1;
+            json_object *idv = NULL;
+            if (json_object_object_get_ex(w, "id", &idv)) id = json_object_get_int64(idv);
+            Win *old = win_find(id);
+            long oldpid = old ? old->pid : -1;
+            char oldapp[256] = "";
+            if (old) snprintf(oldapp, sizeof(oldapp), "%s", old->app_id);
+            win_update_from_json(w);
+            Win *nw = win_find(id);
+            json_object *focv = NULL;
+            int is_focused = json_object_object_get_ex(w, "is_focused", &focv) &&
+                             focv && json_object_is_type(focv, json_type_boolean) &&
+                             json_object_get_boolean(focv);
+            if (is_focused) {
+                if (focused_id != id) dbg("WindowOpenedOrChanged focused window: %lld", id);
+                focused_id = id;
+                if (nw) recompute_focused(now);
+            } else if (id == focused_id && nw &&
+                (oldpid != nw->pid || strcmp(oldapp, nw->app_id) != 0)) {
+                recompute_focused(now);
+            }
+        }
+    } else if (json_object_object_get_ex(root, "WindowClosed", &v)) {
+        json_object *idv = NULL;
+        if (json_object_object_get_ex(v, "id", &idv)) {
+            long long id = json_object_get_int64(idv);
+            win_remove(id);
+            purge_mem_window(id);
+            if (id == focused_id) {
+                focused_id = -1;
+                clear_context();
+            }
+        }
+    } else if (json_object_object_get_ex(root, "WindowFocusChanged", &v)) {
+        if (v && json_object_is_type(v, json_type_null)) {
+            focused_id = -1;
+            /* layer surfaces / overlays: keep current context, don't clobber */
+        } else if (v && json_object_is_type(v, json_type_object)) {
+            json_object *idv = NULL;
+            if (json_object_object_get_ex(v, "id", &idv)) {
+                focused_id = json_object_get_int64(idv);
+                recompute_focused(now);
+            }
+        }
+    }
+    json_object_put(root);
+}
+
+static int run_daemon(void) {
+    if (niri_find_socket() < 0) {
+        fprintf(stderr, "fcitx5-context-state: niri socket not found\n");
+        return 1;
+    }
+    const char *zh = getenv("FCITX5_CONTEXT_ZH_IM");
+    const char *en = getenv("FCITX5_CONTEXT_EN_IM");
+    if (zh && zh[0]) zh_im = zh;
+    if (en && en[0]) en_im = en;
+    const char *sf = getenv("FCITX5_CONTEXT_STATE_FILE");
+    if (sf && sf[0]) {
+        snprintf(state_file, sizeof(state_file), "%s", sf);
+    } else {
+        const char *xdg = getenv("XDG_STATE_HOME");
+        if (xdg && xdg[0]) snprintf(state_file, sizeof(state_file), "%s/fcitx5-context-state/state.json", xdg);
+        else {
+            const char *home = getenv("HOME");
+            if (!home) home = "/tmp";
+            snprintf(state_file, sizeof(state_file), "%s/.local/state/fcitx5-context-state/state.json", home);
+        }
+    }
+    mkdirs_for_file(state_file);
+    load_state();
+
+    niri_initial_windows();
+    int evfd = unix_connect_path(niri_socket);
+    if (evfd < 0) {
+        fprintf(stderr, "fcitx5-context-state: connect to niri failed: %s\n", strerror(errno));
+        return 1;
+    }
+    const char *req = "\"EventStream\"\n";
+    if (write(evfd, req, strlen(req)) < 0) {
+        fprintf(stderr, "fcitx5-context-state: write EventStream failed\n");
+        close(evfd);
+        return 1;
+    }
+    fcntl(evfd, F_SETFL, fcntl(evfd, F_GETFL, 0) | O_NONBLOCK);
+
+    dbg("started, focused=%lld state=%s", focused_id, state_file);
+    int64_t now = now_ms();
+    recompute_focused(now);
+
+    char rbuf[65536];
+    size_t rlen = 0;
+    for (;;) {
+        struct pollfd pfd = { .fd = evfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 100);
+        now = now_ms();
+        if (pr > 0 && (pfd.revents & POLLIN || pfd.revents & POLLHUP)) {
+            for (;;) {
+                if (rlen + 4096 >= sizeof(rbuf)) {
+                    /* drop an oversized line */
+                    rlen = 0;
+                }
+                ssize_t n = read(evfd, rbuf + rlen, sizeof(rbuf) - rlen - 1);
+                if (n > 0) {
+                    rlen += (size_t)n;
+                    char *start = rbuf;
+                    char *nl;
+                    while ((nl = memchr(start, '\n', (rbuf + rlen) - start)) != NULL) {
+                        *nl = 0;
+                        if (nl > start) handle_event_line(start, now);
+                        start = nl + 1;
+                    }
+                    size_t rem = (size_t)((rbuf + rlen) - start);
+                    if (rem && start != rbuf) memmove(rbuf, start, rem);
+                    rlen = rem;
+                    continue;
+                }
+                if (n == 0) {
+                    /* niri went away: exit so systemd restarts */
+                    close(evfd);
+                    return 1;
+                }
+                break;
+            }
+        }
+        if (pr > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
+            close(evfd);
+            return 1;
+        }
+        if (focused_id >= 0) recompute_focused(now);
+        daemon_tick(now);
+    }
+}
+
+/* ---------- CLI helpers ---------- */
+static int cmd_context(long long wanted_id) {
+    if (niri_find_socket() < 0) { fprintf(stderr, "niri socket not found\n"); return 1; }
+    if (niri_initial_windows() < 0) { fprintf(stderr, "niri Windows failed\n"); return 1; }
+    long long id = wanted_id >= 0 ? wanted_id : focused_id;
+    if (id < 0) { fprintf(stderr, "no focused window\n"); return 1; }
+    Context c;
+    int cr = compute_context(id, &c);
+    if (cr == -2) { fprintf(stderr, "window %lld foreground process not detected yet\n", id); return 1; }
+    if (cr != 0) { fprintf(stderr, "window %lld not found\n", id); return 1; }
+    printf("window=%lld app_id=%s pid=%ld\n", id, c.app_id, c.pid);
+    printf("context=%s kind=%s term=%s fg=%s\n", c.key,
+           c.kind == CTX_SHELL ? "shell(内存,默认英文)" : "persistent",
+           c.term[0] ? c.term : "-", c.fg[0] ? c.fg : "-");
+    return 0;
+}
+
+static int cmd_status(void) {
+    const char *xdg = getenv("XDG_STATE_HOME");
+    if (xdg && xdg[0]) snprintf(state_file, sizeof(state_file), "%s/fcitx5-context-state/state.json", xdg);
+    else snprintf(state_file, sizeof(state_file), "%s/.local/state/fcitx5-context-state/state.json", getenv("HOME") ?: "/tmp");
+    load_state();
+    printf("fcitx5 effective=%d (1=zh,0=en)\n", fcitx_effective());
+    printf("saved contexts (%d):\n", npersist);
+    for (int i = 0; i < npersist; i++) printf("  %s = %s\n", persist[i].key, persist[i].zh ? "zh" : "en");
+    return 0;
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr, "usage: %s [daemon|context [window_id]|status]\n", prog);
+}
+
+int main(int argc, char **argv) {
+    signal(SIGPIPE, SIG_IGN);
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--debug") == 0) debug_enabled = 1;
+        else if (strcmp(argv[i], "-v") == 0) debug_enabled = 1;
+    }
+    if (argc >= 2 && strcmp(argv[1], "context") == 0) {
+        long long id = -1;
+        if (argc >= 3) id = atoll(argv[2]);
+        return cmd_context(id);
+    }
+    if (argc >= 2 && strcmp(argv[1], "status") == 0) return cmd_status();
+    if (argc >= 2 && strcmp(argv[1], "daemon") == 0) return run_daemon();
+    if (argc >= 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) { usage(argv[0]); return 0; }
+    /* default: daemon */
+    return run_daemon();
+}

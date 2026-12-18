@@ -1,0 +1,13 @@
+[Unit]
+Description=Per-context Chinese/English input state for fcitx5 (niri)
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/fcitx5-context-state daemon --debug
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
