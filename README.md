@@ -55,6 +55,22 @@ en_im=keyboard-us
 - 修改后守护进程会在约 0.5 秒内自动重新加载并应用到当前窗口，无需重启服务；如果 fcitx5 profile 里的默认输入法变了而 `active_im` 未设置，也会自动跟着更新。
 - 配置文件按设备独立或随 dotfiles 分发都可以；`make install` 不会覆盖已有配置。
 
+#### 强制某个应用使用固定输入法
+
+有些程序（典型如使用 XWayland/Wine 的游戏）会把 `Shift` 当游戏按键，而 fcitx5 的单按 Shift 切换中英文会因此不断切换输入法，导致退出时留下的状态不是想要的英文。可以在配置中用 `force_im.<目标>=<状态>` 锁定某个上下文：
+
+```ini
+# 按 niri app_id 锁定：绝区零始终英文
+force_im.steam_app_zenlesszonezero=en
+# 也可以按完整上下文键（终端 TUI）或输入法名：
+#force_im.term:kitty:omp=active
+#force_im.QQ=mozc
+```
+
+- 目标可以是 niri 的 `app_id`（如 `steam_app_zenlesszonezero`）、完整上下文键（如 `term:kitty:omp`），或省略 `app:` 前缀的 app 上下文。
+- 状态可以是 `en`、`active` 或具体输入法名（如 `mozc`）。
+- 命中锁定规则后，任何切换（包括游戏里按 Shift）都会在约 100ms 内被还原为该状态，并且不会写入 `state.json`；修改或删除规则后约 0.5 秒自动生效。
+
 #### 同时使用多个输入法/语言
 
 不需要在配置文件里列出所有输入法，只要它们已加入 `~/.config/fcitx5/profile`（在 fcitx5 配置工具里启用）：

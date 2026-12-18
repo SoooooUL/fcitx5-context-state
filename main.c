@@ -26,6 +26,7 @@
 #define IFACE "org.fcitx.Fcitx.Controller1"
 #define MAX_WINS 256
 #define MAX_KEYS 1024
+#define MAX_FORCE 64
 #define KEY_LEN 256
 #define RESTORE_DELAY_MS 0
 #define IGNORE_AFTER_APPLY_MS 350
@@ -35,6 +36,13 @@ static char active_im[128] = "rime";
 static char en_im[128] = "keyboard-us";
 static char config_file[PATH_MAX];
 static int force_apply = 0;
+
+typedef struct {
+    char target[KEY_LEN];
+    char state[128];
+} ForceRule;
+static ForceRule force_rules[MAX_FORCE];
+static int nforce = 0;
 
 static char *trim_ws(char *s) {
     while (*s && isspace((unsigned char)*s)) s++;
@@ -111,13 +119,25 @@ static int detect_active_im(const char *en, char *out, size_t outsz) {
     return -1;
 }
 
+static int force_rules_equal(const ForceRule *a, int na, const ForceRule *b, int nb) {
+    if (na != nb) return 0;
+    for (int i = 0; i < na; i++) {
+        if (strcmp(a[i].target, b[i].target) != 0 || strcmp(a[i].state, b[i].state) != 0)
+            return 0;
+    }
+    return 1;
+}
+
 /* Configuration file (key=value):
  *   active_im=rime        (legacy alias: zh_im; any non-English IME e.g. mozc)
  *   en_im=keyboard-us
+ *   force_im.<app-id-or-context>=<state>   (lock a context to en/active/<IME>)
  * If active_im is omitted, auto-detect from fcitx5 profile. Returns 1 if changed. */
 static int reload_config(void) {
     char new_active[sizeof(active_im)] = "";
     char new_en[sizeof(en_im)] = "keyboard-us";
+    ForceRule new_rules[MAX_FORCE];
+    int new_nforce = 0;
     FILE *f = fopen(config_file, "r");
     if (f) {
         char line[512];
@@ -136,6 +156,12 @@ static int reload_config(void) {
                 snprintf(new_active, sizeof(new_active), "%s", v);
             } else if (strcmp(k, "en_im") == 0 || strcmp(k, "en-im") == 0) {
                 snprintf(new_en, sizeof(new_en), "%s", v);
+            } else if ((strncmp(k, "force_im.", 9) == 0 || strncmp(k, "force-im.", 9) == 0) && k[9]) {
+                if (new_nforce < MAX_FORCE) {
+                    snprintf(new_rules[new_nforce].target, sizeof(new_rules[new_nforce].target), "%s", k + 9);
+                    snprintf(new_rules[new_nforce].state, sizeof(new_rules[new_nforce].state), "%s", v);
+                    new_nforce++;
+                }
             }
         }
         fclose(f);
@@ -144,9 +170,13 @@ static int reload_config(void) {
         if (detect_active_im(new_en, new_active, sizeof(new_active)) != 0)
             snprintf(new_active, sizeof(new_active), "rime");
     }
-    if (strcmp(new_active, active_im) == 0 && strcmp(new_en, en_im) == 0) return 0;
+    if (strcmp(new_active, active_im) == 0 && strcmp(new_en, en_im) == 0 &&
+        force_rules_equal(force_rules, nforce, new_rules, new_nforce))
+        return 0;
     snprintf(active_im, sizeof(active_im), "%s", new_active);
     snprintf(en_im, sizeof(en_im), "%s", new_en);
+    memcpy(force_rules, new_rules, sizeof(new_rules[0]) * (size_t)new_nforce);
+    nforce = new_nforce;
     return 1;
 }
 
@@ -913,6 +943,19 @@ static void recompute_focused(int64_t now) {
     if (cr == 0) set_context(&c, now);
 }
 
+static const char *forced_state_for(const Context *ctx) {
+    if (!ctx) return NULL;
+    for (int i = 0; i < nforce; i++) {
+        const char *t = force_rules[i].target;
+        if (!*t) continue;
+        if ((ctx->key[0] && strcmp(t, ctx->key) == 0) ||
+            (ctx->app_id[0] && strcmp(t, ctx->app_id) == 0) ||
+            (strncmp(ctx->key, "app:", 4) == 0 && strcmp(t, ctx->key + 4) == 0))
+            return force_rules[i].state;
+    }
+    return NULL;
+}
+
 static void make_overlay_context(const char *ns, Context *out) {
     memset(out, 0, sizeof(*out));
     snprintf(out->key, sizeof(out->key), "overlay:%s", ns);
@@ -931,7 +974,10 @@ static void check_overlay(int64_t now) {
 static int restore_context(int64_t now) {
     if (!cur_valid) return 0;
     char desired[128] = "en";
-    if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY) {
+    const char *forced = forced_state_for(&cur_ctx);
+    if (forced) {
+        snprintf(desired, sizeof(desired), "%s", forced);
+    } else if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY) {
         if (!map_get(memory_keys, nmem, cur_ctx.key, desired, sizeof(desired))) {
             snprintf(desired, sizeof(desired), "en");
             map_set(memory_keys, &nmem, cur_ctx.key, desired);
@@ -1036,6 +1082,21 @@ static void daemon_tick(int64_t now) {
         dbg("fcitx5 is back, restoring %s", cur_ctx.key);
         restore_context(now);
         return;
+    }
+    {
+        const char *forced = forced_state_for(&cur_ctx);
+        if (forced) {
+            char target[128];
+            resolve_state(forced, target, sizeof(target));
+            if (strcmp(cur_im, target) != 0) {
+                dbg("forced %s -> %s (current=%s), restoring", cur_ctx.key, forced, cur_im);
+                ctx_ready = 0;
+                restore_attempts = 0;
+                ctx_deadline = now;
+                restore_context(now);
+                return;
+            }
+        }
     }
     char ic[80] = "";
     int icrc = fcitx_focused_ic(ic, sizeof(ic));
@@ -1261,6 +1322,8 @@ static int cmd_status(void) {
     reload_config();
     load_state();
     printf("config=%s active_im=%s en_im=%s\n", config_file, active_im, en_im);
+    for (int i = 0; i < nforce; i++)
+        printf("force_im.%s=%s\n", force_rules[i].target, force_rules[i].state);
     char cur_im[128] = "";
     if (fcitx_current_im(cur_im, sizeof(cur_im)) == 0)
         printf("fcitx5 current=%s effective=%s\n", cur_im,
