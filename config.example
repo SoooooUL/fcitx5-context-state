@@ -2,8 +2,11 @@
 # Values are input method names from ~/.config/fcitx5/profile.
 # Changes are picked up automatically within about 0.5s without restarting.
 
-# Input method used for Chinese contexts.
-zh_im=rime
+# Non-English/active input method (Chinese, Japanese, Korean, etc.),
+# e.g. rime, mozc, fcitx5-pinyin-zhwiki...
+# If omitted or commented, it is auto-detected from the fcitx5 profile
+# ([Groups/0] DefaultIM, or the first non-keyboard item).
+#active_im=rime
 
-# Input method used for English contexts (deactivated).
-en_im=keyboard-us
+# English/off input method (deactivated).
+#en_im=keyboard-us

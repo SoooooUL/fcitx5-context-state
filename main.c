@@ -31,7 +31,7 @@
 #define IGNORE_AFTER_APPLY_MS 350
 
 static int debug_enabled = 0;
-static char zh_im[128] = "rime";
+static char active_im[128] = "rime";
 static char en_im[128] = "keyboard-us";
 static char config_file[PATH_MAX];
 static int force_apply = 0;
@@ -60,12 +60,63 @@ static void init_config_path(void) {
     }
 }
 
+/* Pick the default non-English input method from fcitx5's profile. */
+static int detect_active_im(const char *en, char *out, size_t outsz) {
+    char profile[PATH_MAX];
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0]) snprintf(profile, sizeof(profile), "%s/fcitx5/profile", xdg);
+    else {
+        const char *home = getenv("HOME");
+        if (!home) home = "/tmp";
+        snprintf(profile, sizeof(profile), "%s/.config/fcitx5/profile", home);
+    }
+    FILE *f = fopen(profile, "r");
+    if (!f) return -1;
+    char def_im[128] = "";
+    char first_im[128] = "";
+    int in_group0 = 0, in_item0 = 0;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        char *p = trim_ws(line);
+        if (!*p || *p == '#') continue;
+        if (*p == '[') {
+            in_group0 = strcmp(p, "[Groups/0]") == 0;
+            in_item0 = strncmp(p, "[Groups/0/Items/", 16) == 0;
+            continue;
+        }
+        if (!in_group0 && !in_item0) continue;
+        char *eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *k = trim_ws(p);
+        char *v = trim_ws(eq + 1);
+        if (!*v) continue;
+        if (in_group0 && strcmp(k, "DefaultIM") == 0) {
+            snprintf(def_im, sizeof(def_im), "%s", v);
+        } else if (in_item0 && strcmp(k, "Name") == 0 && !first_im[0]) {
+            if (strcmp(v, en) != 0 && strncmp(v, "keyboard-", 9) != 0)
+                snprintf(first_im, sizeof(first_im), "%s", v);
+        }
+    }
+    fclose(f);
+    if (def_im[0] && strcmp(def_im, en) != 0 && strncmp(def_im, "keyboard-", 9) != 0) {
+        snprintf(out, outsz, "%s", def_im);
+        return 0;
+    }
+    if (first_im[0]) {
+        snprintf(out, outsz, "%s", first_im);
+        return 0;
+    }
+    return -1;
+}
+
 /* Configuration file (key=value):
- *   zh_im=rime
+ *   active_im=rime        (legacy alias: zh_im; any non-English IME e.g. mozc)
  *   en_im=keyboard-us
- * Missing file or keys fall back to those defaults. Returns 1 if values changed. */
+ * If active_im is omitted, auto-detect from fcitx5 profile. Returns 1 if changed. */
 static int reload_config(void) {
-    char new_zh[sizeof(zh_im)] = "rime";
+    char new_active[sizeof(active_im)] = "";
     char new_en[sizeof(en_im)] = "keyboard-us";
     FILE *f = fopen(config_file, "r");
     if (f) {
@@ -80,16 +131,21 @@ static int reload_config(void) {
             char *k = trim_ws(p);
             char *v = trim_ws(eq + 1);
             if (!*v) continue;
-            if (strcmp(k, "zh_im") == 0 || strcmp(k, "zh-im") == 0) {
-                snprintf(new_zh, sizeof(new_zh), "%s", v);
+            if (strcmp(k, "active_im") == 0 || strcmp(k, "active-im") == 0 ||
+                strcmp(k, "zh_im") == 0 || strcmp(k, "zh-im") == 0) {
+                snprintf(new_active, sizeof(new_active), "%s", v);
             } else if (strcmp(k, "en_im") == 0 || strcmp(k, "en-im") == 0) {
                 snprintf(new_en, sizeof(new_en), "%s", v);
             }
         }
         fclose(f);
     }
-    if (strcmp(new_zh, zh_im) == 0 && strcmp(new_en, en_im) == 0) return 0;
-    snprintf(zh_im, sizeof(zh_im), "%s", new_zh);
+    if (!new_active[0]) {
+        if (detect_active_im(new_en, new_active, sizeof(new_active)) != 0)
+            snprintf(new_active, sizeof(new_active), "rime");
+    }
+    if (strcmp(new_active, active_im) == 0 && strcmp(new_en, en_im) == 0) return 0;
+    snprintf(active_im, sizeof(active_im), "%s", new_active);
     snprintf(en_im, sizeof(en_im), "%s", new_en);
     return 1;
 }
@@ -440,7 +496,7 @@ static int fcitx_effective(void) {
 
 static int fcitx_apply(int zh) {
     if (zh) {
-        dbus_set_im(zh_im);
+        dbus_set_im(active_im);
         int st = 0;
         if (dbus_state(&st) == 0 && st != 2) dbus_noarg("Activate");
     } else {
@@ -892,7 +948,7 @@ static void daemon_tick(int64_t now) {
     if (now >= next_cfg_check) {
         next_cfg_check = now + 500;
         if (reload_config() > 0) {
-            dbg("config reloaded: zh_im=%s en_im=%s", zh_im, en_im);
+            dbg("config reloaded: active_im=%s en_im=%s", active_im, en_im);
             if (cur_valid) {
                 force_apply = 1;
                 ctx_ready = 0;
@@ -1062,8 +1118,8 @@ static int run_daemon(void) {
     }
     fcntl(evfd, F_SETFL, fcntl(evfd, F_GETFL, 0) | O_NONBLOCK);
 
-    dbg("started, focused=%lld state=%s config=%s zh_im=%s en_im=%s",
-        focused_id, state_file, config_file, zh_im, en_im);
+    dbg("started, focused=%lld state=%s config=%s active_im=%s en_im=%s",
+        focused_id, state_file, config_file, active_im, en_im);
     int64_t now = now_ms();
     recompute_focused(now);
 
@@ -1155,7 +1211,7 @@ static int cmd_status(void) {
     init_config_path();
     reload_config();
     load_state();
-    printf("config=%s zh_im=%s en_im=%s\n", config_file, zh_im, en_im);
+    printf("config=%s active_im=%s en_im=%s\n", config_file, active_im, en_im);
     printf("fcitx5 effective=%d (1=zh,0=en)\n", fcitx_effective());
     printf("saved contexts (%d):\n", npersist);
     for (int i = 0; i < npersist; i++) printf("  %s = %s\n", persist[i].key, persist[i].zh ? "zh" : "en");

@@ -37,17 +37,23 @@ make install
 
 ### 输入法配置
 
-配置文件位于 `~/.config/fcitx5-context-state/config`（`make install` 在文件不存在时从 `config.example` 生成），格式：
+配置文件位于 `~/.config/fcitx5-context-state/config`（遵循 `XDG_CONFIG_HOME`；`make install` 在文件不存在时从 `config.example` 生成），格式：
 
 ```ini
-zh_im=rime
+# 启用输入法时的输入法名（中文、日文、韩文等均可）
+active_im=rime
+
+# 英文/关闭输入法状态使用的输入法名
 en_im=keyboard-us
 ```
 
-- `zh_im`：中文上下文使用的输入法名，例如换成 `mozc`（需要已加入 `~/.config/fcitx5/profile`）。
-- `en_im`：英文上下文使用的输入法名，通常保持 `keyboard-us`。
-- 修改后守护进程会在约 0.5 秒内自动重新加载并应用到当前窗口，无需重启服务。
-- 配置只区分“中文/英文”两种状态，不区分多个中文输入法；若同时使用 Rime 和 Mozc，需要把 `zh_im` 设为想默认使用的那一个。
+- `active_im`：非英文输入法名，例如中文用 `rime`，日文用 `mozc`，其他中/日/韩输入法同理。Mozc 是日语输入法，不是中文输入法。
+- `en_im`：英文状态使用的输入法名，通常是 `keyboard-us`；如果设备用其他英文布局（如 `keyboard-gb`），改成对应的名字。
+- 两项都可以省略；`en_im` 省略时为 `keyboard-us`。`active_im` 省略或注释掉时，守护进程会自动从 `~/.config/fcitx5/profile` 的 `[Groups/0]` 里读取 `DefaultIM`，如果它是键盘布局则取第一个非 `keyboard-*` 输入法；因此把仓库/配置同步到另一台使用不同输入法的设备上，通常不需要手动改配置。
+- 旧配置键 `zh_im` 仍然兼容，等价于 `active_im`（名称仅因历史原因保留）。
+- 修改后守护进程会在约 0.5 秒内自动重新加载并应用到当前窗口，无需重启服务；如果 fcitx5 profile 里的默认输入法变了而 `active_im` 未设置，也会自动跟着更新。
+- 配置只区分“启用输入法/英文”两种状态，不区分同一设备上的多个非英文输入法；如果同时使用 Rime 和 Mozc，需要把 `active_im` 设为当前想默认使用的那一个。
+- 配置文件按设备独立或随 dotfiles 分发都可以；`make install` 不会覆盖已有配置。
 
 ## 使用
 
@@ -66,7 +72,7 @@ systemctl --user status fcitx5-context-state
 systemctl --user restart fcitx5-context-state
 ```
 
-状态保存在 `~/.local/state/fcitx5-context-state/state.json`（权限 0600），格式：
+状态保存在 `~/.local/state/fcitx5-context-state/state.json`（遵循 `XDG_STATE_HOME`，权限 0600），格式：
 
 ```json
 {
@@ -78,4 +84,16 @@ systemctl --user restart fcitx5-context-state
 }
 ```
 
-同一个 `app_id` 的普通应用窗口共享状态；tmux/screen 等终端复用器会被整体识别为一个 TUI 进程，不会细分到 pane。焦点切换与 fcitx5 的状态同步存在短暂时序，守护进程会在轮询中纠正。在浮层里手动切到中文会在本次会话内记住；重启守护进程后浮层恢复默认英文。
+状态值 `"zh"`/`"en"` 是历史命名：`"zh"` 表示**启用非英文输入法**（中文、日文等，实际使用的是配置/自动检测出的 `active_im`），`"en"` 表示英文/关闭状态。状态文件在不同设备之间格式兼容。
+
+### 跨设备使用
+
+本项目是单文件 C 程序（`main.c`，依赖 `libsystemd` 和 `json-c`），运行环境要求 Linux + niri + fcitx5。换设备时注意：
+
+- 依赖包名因发行版而异；Arch 上为 `gcc pkgconf json-c systemd-libs`，Debian/Ubuntu 上对应 `build-essential pkg-config libjson-c-dev libsystemd-dev`。
+- 路径遵循 `XDG_CONFIG_HOME` / `XDG_STATE_HOME`，默认分别是 `~/.config` 和 `~/.local/state`。
+- `active_im`/`en_im` 必须是目标设备 `~/.config/fcitx5/profile` 中真实存在的输入法名；省略 `active_im` 时会自动检测该设备的默认非英文输入法。
+- 终端识别内置了常见终端列表；换到其他终端程序（如自定义包装器）时，可能需要把其 `.desktop` 对应的可执行文件名补充到 `terminal_apps`。
+- 重新构建安装：`make && make install`；服务由 systemd 用户单元管理，重启服务会立即读取新配置。
+
+同一个 `app_id` 的普通应用窗口共享状态；tmux/screen 等终端复用器会被整体识别为一个 TUI 进程，不会细分到 pane。焦点切换与 fcitx5 的状态同步存在短暂时序，守护进程会在轮询中纠正。在浮层里手动切到启用输入法会在本次会话内记住；重启守护进程后浮层恢复默认英文。
