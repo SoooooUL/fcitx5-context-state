@@ -16,6 +16,6 @@
 # Lock a context to a fixed state; user/application toggles are immediately reverted
 # and not saved. Match by app id (niri app_id), full context key (e.g. term:kitty:omp),
 # or context key without the app: prefix.
-# Value can be en, active, or an input method name (e.g. mozc).
+# Value can be en, active, an input method name (e.g. mozc), or rime+en.
 # Useful for games that use Shift (fcitx5 single-Shift toggle) as a game key.
 #force_im.steam_app_zenlesszonezero=en

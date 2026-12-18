@@ -68,8 +68,28 @@ force_im.steam_app_zenlesszonezero=en
 ```
 
 - 目标可以是 niri 的 `app_id`（如 `steam_app_zenlesszonezero`）、完整上下文键（如 `term:kitty:omp`），或省略 `app:` 前缀的 app 上下文。
-- 状态可以是 `en`、`active` 或具体输入法名（如 `mozc`）。
+- 状态可以是 `en`、`active`、具体输入法名（如 `mozc`），或带 `+en` 的 Rime 英文模式（如 `rime+en`）。
 - 命中锁定规则后，任何切换（包括游戏里按 Shift）都会在约 100ms 内被还原为该状态，并且不会写入 `state.json`；修改或删除规则后约 0.5 秒自动生效。
+
+#### Rime 内部中/英文模式
+
+如果希望 Shift 的中英切换由 Rime 自己处理（而不是 fcitx5 切换到 `keyboard-us`），可以：
+
+1. 在 `~/.config/fcitx5/config` 里不要绑定 `[Hotkey/AltTriggerKeys]` 的 Shift（注释或删除 `0=Shift+Shift_L`、`1=Shift+Shift_R`）；
+2. 在 Rime 的自定义配置里把左右 Shift 都交给 `ascii_composer`，例如：
+   ```yaml
+   patch:
+     ascii_composer/switch_key:
+       Shift_L: inline_ascii
+       Shift_R: inline_ascii
+   ```
+
+守护进程会通过 fcitx5-rime 的 D-Bus 接口（`/rime` 的 `IsAsciiMode` / `SetAsciiMode`）跟踪并恢复 Rime 自身的英文模式：
+
+- Rime 中文模式保存为 `active`（或显式 `rime`）；
+- Rime 英文模式保存为 `<rime输入法名>+en`，例如 `rime+en`；
+- 切回该上下文时会把 fcitx5 切到 Rime 并恢复 Rime 的 `ascii_mode`；切换到 `keyboard-us` 等其他输入法仍然保存为 `en` 或其他具体输入法名。
+- 使用 `set_ascii_mode` / `unset_ascii_mode` 等其他 Rime 配置时同样有效，只要最终是 Rime 的 `ascii_mode` 状态变化。
 
 #### 同时使用多个输入法/语言
 
@@ -115,6 +135,7 @@ systemctl --user restart fcitx5-context-state
 - `"active"`：使用默认输入法（配置/自动检测出的 `active_im`），默认配置变化时会跟着变。
 - `"en"`：英文/关闭状态（使用 `en_im`）。
 - 其他字符串（如 `"rime"`、`"mozc"`）：该上下文固定使用的具体 fcitx5 输入法名。
+- `"<输入法名>+en"`（如 `"rime+en"`）：使用该输入法并开启其英文/ASCII 模式；目前用于 Rime 的 `ascii_mode`。
 
 旧版 `version: 1` 的 `"zh"` 值加载时自动迁移为 `"active"`，`"en"` 保持为 `"en"`；布尔值兼容。状态文件在不同设备之间格式兼容。
 

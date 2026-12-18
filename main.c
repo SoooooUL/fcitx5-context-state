@@ -278,18 +278,45 @@ static int map_set(KeyState *m, int *pn, const char *key, const char *state) {
     return 1;
 }
 
-/* Concrete fcitx5 current IM -> canonical state value. */
+static int is_rime_im(const char *im) {
+    return im && strcmp(im, "rime") == 0;
+}
+
+/* Concrete fcitx5 current effective state -> canonical state value.
+ * Rime's internal ascii_mode is represented as "<im>+en" (e.g. rime+en). */
 static void canonical_state(const char *cur_im, char *out, size_t outsz) {
     if (strcmp(cur_im, en_im) == 0) snprintf(out, outsz, "en");
     else if (strcmp(cur_im, active_im) == 0) snprintf(out, outsz, "active");
     else snprintf(out, outsz, "%s", cur_im);
 }
 
-/* Canonical state value -> concrete fcitx5 input method name. */
+/* Canonical state value -> concrete fcitx5 input method name and ascii flag. */
+static void resolve_state_ex(const char *state, char *out, size_t outsz, int *ascii_out) {
+    if (ascii_out) *ascii_out = 0;
+    char base[128];
+    size_t slen = strlen(state);
+    if (slen > 3 && strcmp(state + slen - 3, "+en") == 0) {
+        size_t blen = slen - 3;
+        if (blen >= sizeof(base)) blen = sizeof(base) - 1;
+        memcpy(base, state, blen);
+        base[blen] = 0;
+        if (ascii_out) *ascii_out = 1;
+    } else {
+        snprintf(base, sizeof(base), "%s", state);
+    }
+    if (strcmp(base, "en") == 0) snprintf(out, outsz, "%s", en_im);
+    else if (strcmp(base, "active") == 0) snprintf(out, outsz, "%s", active_im);
+    else snprintf(out, outsz, "%s", base);
+}
+
+static void effective_from_target(const char *im, int ascii, char *out, size_t outsz) {
+    if (ascii && is_rime_im(im)) snprintf(out, outsz, "%s+en", im);
+    else snprintf(out, outsz, "%s", im);
+}
+
 static void resolve_state(const char *state, char *out, size_t outsz) {
-    if (strcmp(state, "en") == 0) snprintf(out, outsz, "%s", en_im);
-    else if (strcmp(state, "active") == 0) snprintf(out, outsz, "%s", active_im);
-    else snprintf(out, outsz, "%s", state);
+    int ascii = 0;
+    resolve_state_ex(state, out, outsz, &ascii);
 }
 
 static void purge_mem_window(long long id) {
@@ -463,6 +490,58 @@ static int dbus_set_im(const char *im) {
     return -1;
 }
 
+static int rime_call(const char *member, sd_bus_error *err,
+                     sd_bus_message **reply, const char *types, ...) {
+    sd_bus_message *m = NULL;
+    int r = sd_bus_message_new_method_call(bus, &m, SVC, "/rime",
+                                           "org.fcitx.Fcitx.Rime1", member);
+    if (r < 0) return r;
+    sd_bus_message_set_auto_start(m, 0);
+    if (types) {
+        va_list ap;
+        va_start(ap, types);
+        r = sd_bus_message_appendv(m, types, ap);
+        va_end(ap);
+        if (r < 0) { sd_bus_message_unref(m); return r; }
+    }
+    r = sd_bus_call(bus, m, 0, err, reply);
+    sd_bus_message_unref(m);
+    return r;
+}
+
+static int rime_is_ascii(int *out) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        sd_bus_message *m = NULL;
+        int r = rime_call("IsAsciiMode", &err, &m, NULL);
+        if (r >= 0 && m) {
+            int b = 0;
+            r = sd_bus_message_read(m, "b", &b);
+            sd_bus_message_unref(m);
+            sd_bus_error_free(&err);
+            if (r >= 0) { *out = b ? 1 : 0; return 0; }
+        } else {
+            if (m) sd_bus_message_unref(m);
+            sd_bus_error_free(&err);
+        }
+        bus_close();
+    }
+    return -1;
+}
+
+static int rime_set_ascii(int ascii) {
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (bus_ensure() < 0) return -1;
+        sd_bus_error err = SD_BUS_ERROR_NULL;
+        int r = rime_call("SetAsciiMode", &err, NULL, "b", ascii ? 1 : 0);
+        sd_bus_error_free(&err);
+        if (r >= 0) return 0;
+        bus_close();
+    }
+    return -1;
+}
+
 static int dbus_noarg(const char *member) {
     for (int attempt = 0; attempt < 2; attempt++) {
         if (bus_ensure() < 0) return -1;
@@ -542,22 +621,32 @@ static int fcitx_owner_changed(void) {
     return changed;
 }
 
-/* Current effective concrete IM: the active IME name when activated, otherwise en_im. */
+/* Current effective state: active IME name (with Rime +en suffix if its ascii
+ * mode is on) when activated, otherwise en_im. */
 static int fcitx_current_im(char *out, size_t outsz) {
     int st = 0;
     char im[128] = "";
     if (dbus_state(&st) < 0) return -1;
     if (dbus_im(im, sizeof(im)) < 0) return -1;
-    if (st == 2 && im[0] && strcmp(im, en_im) != 0)
+    if (st == 2 && im[0] && strcmp(im, en_im) != 0) {
+        if (is_rime_im(im)) {
+            int ascii = 0;
+            if (rime_is_ascii(&ascii) == 0 && ascii) {
+                snprintf(out, outsz, "%s+en", im);
+                return 0;
+            }
+        }
         snprintf(out, outsz, "%s", im);
-    else
+    } else {
         snprintf(out, outsz, "%s", en_im);
+    }
     return 0;
 }
 
 static int fcitx_apply_state(const char *state) {
     char target[128];
-    resolve_state(state, target, sizeof(target));
+    int want_ascii = 0;
+    resolve_state_ex(state, target, sizeof(target), &want_ascii);
     int target_en = strcmp(target, en_im) == 0;
     if (target_en) {
         dbus_set_im(en_im);
@@ -567,10 +656,13 @@ static int fcitx_apply_state(const char *state) {
         dbus_set_im(target);
         int st = 0;
         if (dbus_state(&st) == 0 && st != 2) dbus_noarg("Activate");
+        if (is_rime_im(target)) rime_set_ascii(want_ascii);
     }
+    char expected[128];
+    effective_from_target(target, want_ascii, expected, sizeof(expected));
     char cur[128] = "";
     if (fcitx_current_im(cur, sizeof(cur)) != 0) return -1;
-    return strcmp(cur, target) == 0 ? 0 : -1;
+    return strcmp(cur, expected) == 0 ? 0 : -1;
 }
 
 /* ---------- niri IPC ---------- */
@@ -1001,9 +1093,12 @@ static int restore_context(int64_t now) {
         return 0;
     }
     char target[128];
-    resolve_state(desired, target, sizeof(target));
-    dbg("restore %s -> %s (im=%s current=%s)", cur_ctx.key, desired, target, cur);
-    if (strcmp(cur, target) != 0 || force_apply) {
+    int target_ascii = 0;
+    resolve_state_ex(desired, target, sizeof(target), &target_ascii);
+    char target_eff[128];
+    effective_from_target(target, target_ascii, target_eff, sizeof(target_eff));
+    dbg("restore %s -> %s (im=%s current=%s)", cur_ctx.key, desired, target_eff, cur);
+    if (strcmp(cur, target_eff) != 0 || force_apply) {
         fcitx_apply_state(desired);
         force_apply = 0;
     }
@@ -1012,16 +1107,16 @@ static int restore_context(int64_t now) {
         ctx_deadline = now + 120;
         return 0;
     }
-    if (strcmp(after, target) != 0 && restore_attempts < 4) {
+    if (strcmp(after, target_eff) != 0 && restore_attempts < 4) {
         restore_attempts++;
         ctx_deadline = now + 120;
         return 0;
     }
-    if (strcmp(after, target) != 0) {
-        dbg("restore failed %s -> %s (current=%s)", cur_ctx.key, target, after);
+    if (strcmp(after, target_eff) != 0) {
+        dbg("restore failed %s -> %s (current=%s)", cur_ctx.key, target_eff, after);
         snprintf(expected_im, sizeof(expected_im), "%s", after);
     } else {
-        snprintf(expected_im, sizeof(expected_im), "%s", target);
+        snprintf(expected_im, sizeof(expected_im), "%s", target_eff);
     }
     ignore_until = now + IGNORE_AFTER_APPLY_MS;
     ctx_ready = 1;
@@ -1087,8 +1182,11 @@ static void daemon_tick(int64_t now) {
         const char *forced = forced_state_for(&cur_ctx);
         if (forced) {
             char target[128];
-            resolve_state(forced, target, sizeof(target));
-            if (strcmp(cur_im, target) != 0) {
+            int target_ascii = 0;
+            resolve_state_ex(forced, target, sizeof(target), &target_ascii);
+            char target_eff[128];
+            effective_from_target(target, target_ascii, target_eff, sizeof(target_eff));
+            if (strcmp(cur_im, target_eff) != 0) {
                 dbg("forced %s -> %s (current=%s), restoring", cur_ctx.key, forced, cur_im);
                 ctx_ready = 0;
                 restore_attempts = 0;
@@ -1327,7 +1425,8 @@ static int cmd_status(void) {
     char cur_im[128] = "";
     if (fcitx_current_im(cur_im, sizeof(cur_im)) == 0)
         printf("fcitx5 current=%s effective=%s\n", cur_im,
-               strcmp(cur_im, en_im) == 0 ? "en" : "on");
+               strcmp(cur_im, en_im) == 0 ? "en" :
+               (strstr(cur_im, "+en") ? "rime-en" : "on"));
     else
         printf("fcitx5 unavailable\n");
     printf("saved contexts (%d):\n", npersist);
