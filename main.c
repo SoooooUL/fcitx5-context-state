@@ -282,6 +282,34 @@ static int dbus_noarg(const char *member) {
     return -1;
 }
 
+/* Track the fcitx5 D-Bus unique name so a quick restart (D-Bus activated) is not
+ * mistaken for the user toggling the input method state. */
+static char fcitx_owner[128] = "";
+static int fcitx_owner_changed(void) {
+    if (bus_ensure() < 0) return -1;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_call_method(bus, "org.freedesktop.DBus",
+                               "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                               "GetNameOwner", &err, &reply, "s", SVC);
+    const char *cur = "";
+    if (r >= 0 && reply) {
+        const char *owner = NULL;
+        if (sd_bus_message_read(reply, "s", &owner) >= 0 && owner)
+            cur = owner;
+    }
+    if (reply) sd_bus_message_unref(reply);
+    sd_bus_error_free(&err);
+    int changed = 0;
+    if (fcitx_owner[0] == 0) {
+        snprintf(fcitx_owner, sizeof(fcitx_owner), "%s", cur);
+    } else if (strcmp(fcitx_owner, cur) != 0) {
+        snprintf(fcitx_owner, sizeof(fcitx_owner), "%s", cur);
+        changed = 1;
+    }
+    return changed;
+}
+
 static int fcitx_effective(void) {
     int st = 0;
     char im[128] = "";
@@ -735,6 +763,20 @@ static void daemon_tick(int64_t now) {
     if (!cur_valid) return;
     if (!ctx_ready) {
         if (now >= ctx_deadline) restore_context(now);
+        return;
+    }
+    int oc = fcitx_owner_changed();
+    if (oc < 0) {
+        fcitx_lost = 1;
+        return;
+    }
+    if (oc > 0) {
+        dbg("fcitx5 restarted, restoring %s", cur_ctx.key);
+        fcitx_lost = 0;
+        ctx_ready = 0;
+        restore_attempts = 0;
+        ctx_deadline = now;
+        restore_context(now);
         return;
     }
     int eff = fcitx_effective();
