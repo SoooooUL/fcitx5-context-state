@@ -302,6 +302,45 @@ static int dbus_noarg(const char *member) {
     return -1;
 }
 
+/* Return the UUID of the currently focused fcitx5 input context, or "" if none.
+ * A newly focused app/text field creates a new IC with its own default state,
+ * which must not be mistaken for the user toggling the input method. */
+static int fcitx_focused_ic(char *out, size_t outsz) {
+    out[0] = 0;
+    if (bus_ensure() < 0) return -1;
+    sd_bus_error err = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = NULL;
+    int r = bus_call("DebugInfo", &err, &reply, NULL);
+    if (r < 0) {
+        sd_bus_error_free(&err);
+        if (reply) sd_bus_message_unref(reply);
+        bus_close();
+        return -1;
+    }
+    const char *s = NULL;
+    if (sd_bus_message_read(reply, "s", &s) >= 0 && s) {
+        const char *p = s;
+        while ((p = strstr(p, "focus:1")) != NULL) {
+            if (p[7] != 0 && !isspace((unsigned char)p[7])) { p += 7; continue; }
+            const char *lb = p;
+            while (lb > s && lb[-1] != '\n') lb--;
+            const char *open = memchr(lb, '[', (size_t)(p - lb));
+            const char *close = open ? memchr(open + 1, ']', (size_t)(p - open - 1)) : NULL;
+            if (open && close && close > open + 1) {
+                size_t len = (size_t)(close - open - 1);
+                if (len >= outsz) len = outsz - 1;
+                memcpy(out, open + 1, len);
+                out[len] = 0;
+                break;
+            }
+            p += 7;
+        }
+    }
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&err);
+    return 0;
+}
+
 /* Track the fcitx5 D-Bus unique name so a quick restart (D-Bus activated) is not
  * mistaken for the user toggling the input method state. */
 static char fcitx_owner[128] = "";
@@ -687,6 +726,7 @@ static int expected_zh = 0;
 static int64_t ctx_deadline = 0;
 static int64_t ignore_until = 0;
 static int restore_attempts = 0;
+static char expected_ic[80] = "";
 
 static void set_context(const Context *ctx, int64_t now) {
     if (cur_valid && strcmp(cur_ctx.key, ctx->key) == 0 && cur_ctx.kind == ctx->kind) {
@@ -776,6 +816,11 @@ static int restore_context(int64_t now) {
     ignore_until = now + IGNORE_AFTER_APPLY_MS;
     ctx_ready = 1;
     fcitx_lost = 0;
+    {
+        char ic[80] = "";
+        if (fcitx_focused_ic(ic, sizeof(ic)) == 0)
+            snprintf(expected_ic, sizeof(expected_ic), "%s", ic);
+    }
     return 0;
 }
 
@@ -812,6 +857,21 @@ static void daemon_tick(int64_t now) {
         dbg("fcitx5 is back, restoring %s", cur_ctx.key);
         restore_context(now);
         return;
+    }
+    char ic[80] = "";
+    int icrc = fcitx_focused_ic(ic, sizeof(ic));
+    if (icrc == 0 && strcmp(ic, expected_ic) != 0) {
+        dbg("focused IC changed (%s -> %s), state %s", expected_ic, ic, eff ? "zh" : "en");
+        snprintf(expected_ic, sizeof(expected_ic), "%s", ic);
+        if (eff != expected_zh && expected_zh && !eff) {
+            /* A newly focused app/text field starts inactive (English) even
+             * though this context wants Chinese: apply the saved state again. */
+            ctx_ready = 0;
+            restore_attempts = 0;
+            ctx_deadline = now;
+            restore_context(now);
+            return;
+        }
     }
     if (now <= ignore_until) return;
     if (eff != expected_zh) {
@@ -930,6 +990,8 @@ static int run_daemon(void) {
     int64_t now = now_ms();
     recompute_focused(now);
 
+    /* reset IC tracking for a fresh daemon instance */
+    expected_ic[0] = 0;
     check_overlay(now);
     int64_t next_overlay_check = 0;
     char rbuf[65536];
