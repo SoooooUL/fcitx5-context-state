@@ -16,6 +16,8 @@ ime-context-state: main.c
 install: ime-context-state
 	install -Dm755 ime-context-state $(DESTDIR)$(BINDIR)/ime-context-state
 	install -Dm644 fcitx5-context-state.service $(DESTDIR)$(UNITDIR)/fcitx5-context-state.service
+	install -d $(HOME)/.config/fcitx5-context-state
+	test -e $(HOME)/.config/fcitx5-context-state/config || install -m644 config.example $(HOME)/.config/fcitx5-context-state/config
 	-systemctl --user daemon-reload
 	-systemctl --user enable --now fcitx5-context-state.service
 	-systemctl --user try-restart fcitx5-context-state.service

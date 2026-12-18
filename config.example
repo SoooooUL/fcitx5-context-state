@@ -1,0 +1,9 @@
+# fcitx5-context-state configuration
+# Values are input method names from ~/.config/fcitx5/profile.
+# Changes are picked up automatically within about 0.5s without restarting.
+
+# Input method used for Chinese contexts.
+zh_im=rime
+
+# Input method used for English contexts (deactivated).
+en_im=keyboard-us

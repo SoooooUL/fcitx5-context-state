@@ -31,8 +31,68 @@
 #define IGNORE_AFTER_APPLY_MS 350
 
 static int debug_enabled = 0;
-static const char *zh_im = "rime";
-static const char *en_im = "keyboard-us";
+static char zh_im[128] = "rime";
+static char en_im[128] = "keyboard-us";
+static char config_file[PATH_MAX];
+static int force_apply = 0;
+
+static char *trim_ws(char *s) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    *end = 0;
+    return s;
+}
+
+static void init_config_path(void) {
+    const char *cf = getenv("FCITX5_CONTEXT_STATE_CONFIG");
+    if (cf && cf[0]) {
+        snprintf(config_file, sizeof(config_file), "%s", cf);
+        return;
+    }
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && xdg[0]) {
+        snprintf(config_file, sizeof(config_file), "%s/fcitx5-context-state/config", xdg);
+    } else {
+        const char *home = getenv("HOME");
+        if (!home) home = "/tmp";
+        snprintf(config_file, sizeof(config_file), "%s/.config/fcitx5-context-state/config", home);
+    }
+}
+
+/* Configuration file (key=value):
+ *   zh_im=rime
+ *   en_im=keyboard-us
+ * Missing file or keys fall back to those defaults. Returns 1 if values changed. */
+static int reload_config(void) {
+    char new_zh[sizeof(zh_im)] = "rime";
+    char new_en[sizeof(en_im)] = "keyboard-us";
+    FILE *f = fopen(config_file, "r");
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof(line), f)) {
+            line[strcspn(line, "\r\n")] = 0;
+            char *p = trim_ws(line);
+            if (!*p || *p == '#') continue;
+            char *eq = strchr(p, '=');
+            if (!eq) continue;
+            *eq = 0;
+            char *k = trim_ws(p);
+            char *v = trim_ws(eq + 1);
+            if (!*v) continue;
+            if (strcmp(k, "zh_im") == 0 || strcmp(k, "zh-im") == 0) {
+                snprintf(new_zh, sizeof(new_zh), "%s", v);
+            } else if (strcmp(k, "en_im") == 0 || strcmp(k, "en-im") == 0) {
+                snprintf(new_en, sizeof(new_en), "%s", v);
+            }
+        }
+        fclose(f);
+    }
+    if (strcmp(new_zh, zh_im) == 0 && strcmp(new_en, en_im) == 0) return 0;
+    snprintf(zh_im, sizeof(zh_im), "%s", new_zh);
+    snprintf(en_im, sizeof(en_im), "%s", new_en);
+    return 1;
+}
 
 static int64_t now_ms(void) {
     struct timespec ts;
@@ -805,7 +865,10 @@ static int restore_context(int64_t now) {
         return 0;
     }
     dbg("restore %s -> %s (current %s)", cur_ctx.key, desired ? "zh" : "en", eff ? "zh" : "en");
-    if (eff != desired) fcitx_apply(desired);
+    if (eff != desired || force_apply) {
+        fcitx_apply(desired);
+        force_apply = 0;
+    }
     int after = fcitx_effective();
     if (after != desired && restore_attempts < 4) {
         restore_attempts++;
@@ -825,6 +888,21 @@ static int restore_context(int64_t now) {
 }
 
 static void daemon_tick(int64_t now) {
+    static int64_t next_cfg_check = 0;
+    if (now >= next_cfg_check) {
+        next_cfg_check = now + 500;
+        if (reload_config() > 0) {
+            dbg("config reloaded: zh_im=%s en_im=%s", zh_im, en_im);
+            if (cur_valid) {
+                force_apply = 1;
+                ctx_ready = 0;
+                restore_attempts = 0;
+                ctx_deadline = now;
+                restore_context(now);
+                return;
+            }
+        }
+    }
     if (!cur_valid) return;
     if (!ctx_ready) {
         if (now >= ctx_deadline) restore_context(now);
@@ -953,10 +1031,8 @@ static int run_daemon(void) {
         fprintf(stderr, "fcitx5-context-state: niri socket not found\n");
         return 1;
     }
-    const char *zh = getenv("FCITX5_CONTEXT_ZH_IM");
-    const char *en = getenv("FCITX5_CONTEXT_EN_IM");
-    if (zh && zh[0]) zh_im = zh;
-    if (en && en[0]) en_im = en;
+    init_config_path();
+    reload_config();
     const char *sf = getenv("FCITX5_CONTEXT_STATE_FILE");
     if (sf && sf[0]) {
         snprintf(state_file, sizeof(state_file), "%s", sf);
@@ -986,7 +1062,8 @@ static int run_daemon(void) {
     }
     fcntl(evfd, F_SETFL, fcntl(evfd, F_GETFL, 0) | O_NONBLOCK);
 
-    dbg("started, focused=%lld state=%s", focused_id, state_file);
+    dbg("started, focused=%lld state=%s config=%s zh_im=%s en_im=%s",
+        focused_id, state_file, config_file, zh_im, en_im);
     int64_t now = now_ms();
     recompute_focused(now);
 
@@ -1075,7 +1152,10 @@ static int cmd_status(void) {
     const char *xdg = getenv("XDG_STATE_HOME");
     if (xdg && xdg[0]) snprintf(state_file, sizeof(state_file), "%s/fcitx5-context-state/state.json", xdg);
     else snprintf(state_file, sizeof(state_file), "%s/.local/state/fcitx5-context-state/state.json", getenv("HOME") ?: "/tmp");
+    init_config_path();
+    reload_config();
     load_state();
+    printf("config=%s zh_im=%s en_im=%s\n", config_file, zh_im, en_im);
     printf("fcitx5 effective=%d (1=zh,0=en)\n", fcitx_effective());
     printf("saved contexts (%d):\n", npersist);
     for (int i = 0; i < npersist; i++) printf("  %s = %s\n", persist[i].key, persist[i].zh ? "zh" : "en");

@@ -35,6 +35,20 @@ make install
 
 不需要修改 fcitx5 的 `ShareInputState`（保持默认 `No` 即可）；守护进程会通过 D-Bus 在当前获得焦点的输入上下文上切换输入法和激活状态，并在焦点变化时立即恢复，避免延迟到打字过程中才切换。
 
+### 输入法配置
+
+配置文件位于 `~/.config/fcitx5-context-state/config`（`make install` 在文件不存在时从 `config.example` 生成），格式：
+
+```ini
+zh_im=rime
+en_im=keyboard-us
+```
+
+- `zh_im`：中文上下文使用的输入法名，例如换成 `mozc`（需要已加入 `~/.config/fcitx5/profile`）。
+- `en_im`：英文上下文使用的输入法名，通常保持 `keyboard-us`。
+- 修改后守护进程会在约 0.5 秒内自动重新加载并应用到当前窗口，无需重启服务。
+- 配置只区分“中文/英文”两种状态，不区分多个中文输入法；若同时使用 Rime 和 Mozc，需要把 `zh_im` 设为想默认使用的那一个。
+
 ## 使用
 
 ```bash
@@ -44,7 +58,7 @@ ime-context-state context
 # 查看指定窗口的上下文
 ime-context-state context <window_id>
 
-# 查看 fcitx5 状态和已保存上下文
+# 查看当前配置（zh_im/en_im）、fcitx5 状态和已保存上下文
 ime-context-state status
 
 # 服务管理
