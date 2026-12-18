@@ -215,12 +215,32 @@ static int bus_ensure(void) {
     return 0;
 }
 
+/* Call fcitx5 without D-Bus auto-start: killing fcitx5 must keep it stopped
+ * until the user actually starts it again. */
+static int bus_call(const char *member, sd_bus_error *err, sd_bus_message **reply,
+                    const char *types, ...) {
+    sd_bus_message *m = NULL;
+    int r = sd_bus_message_new_method_call(bus, &m, SVC, PATH, IFACE, member);
+    if (r < 0) return r;
+    sd_bus_message_set_auto_start(m, 0);
+    if (types) {
+        va_list ap;
+        va_start(ap, types);
+        r = sd_bus_message_appendv(m, types, ap);
+        va_end(ap);
+        if (r < 0) { sd_bus_message_unref(m); return r; }
+    }
+    r = sd_bus_call(bus, m, 0, err, reply);
+    sd_bus_message_unref(m);
+    return r;
+}
+
 static int dbus_state(int *st) {
     for (int attempt = 0; attempt < 2; attempt++) {
         if (bus_ensure() < 0) return -1;
         sd_bus_error err = SD_BUS_ERROR_NULL;
         sd_bus_message *m = NULL;
-        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "State", &err, &m, NULL);
+        int r = bus_call("State", &err, &m, NULL);
         if (r >= 0) {
             int32_t v = 0;
             r = sd_bus_message_read(m, "i", &v);
@@ -241,7 +261,7 @@ static int dbus_im(char *out, size_t outsz) {
         if (bus_ensure() < 0) return -1;
         sd_bus_error err = SD_BUS_ERROR_NULL;
         sd_bus_message *m = NULL;
-        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "CurrentInputMethod", &err, &m, NULL);
+        int r = bus_call("CurrentInputMethod", &err, &m, NULL);
         if (r >= 0) {
             const char *s = NULL;
             r = sd_bus_message_read(m, "s", &s);
@@ -262,7 +282,7 @@ static int dbus_set_im(const char *im) {
     for (int attempt = 0; attempt < 2; attempt++) {
         if (bus_ensure() < 0) return -1;
         sd_bus_error err = SD_BUS_ERROR_NULL;
-        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, "SetCurrentIM", &err, NULL, "s", im);
+        int r = bus_call("SetCurrentIM", &err, NULL, "s", im);
         sd_bus_error_free(&err);
         if (r >= 0) return 0;
         bus_close();
@@ -274,7 +294,7 @@ static int dbus_noarg(const char *member) {
     for (int attempt = 0; attempt < 2; attempt++) {
         if (bus_ensure() < 0) return -1;
         sd_bus_error err = SD_BUS_ERROR_NULL;
-        int r = sd_bus_call_method(bus, SVC, PATH, IFACE, member, &err, NULL, NULL);
+        int r = bus_call(member, &err, NULL, NULL);
         sd_bus_error_free(&err);
         if (r >= 0) return 0;
         bus_close();

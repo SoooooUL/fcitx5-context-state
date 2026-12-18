@@ -31,7 +31,7 @@ make
 make install
 ```
 
-`make install` 会把二进制安装到 `~/.local/bin/fcitx5-context-state`，unit 安装到 `~/.config/systemd/user/`，并执行 `systemctl --user enable --now fcitx5-context-state.service`。
+`make install` 会把二进制安装到 `~/.local/bin/ime-context-state`（进程名不含 `fcitx5`，避免被 `pkill fcitx5` 误杀），unit 安装到 `~/.config/systemd/user/`，并执行 `systemctl --user enable --now fcitx5-context-state.service`。
 
 不需要修改 fcitx5 的 `ShareInputState`（保持默认 `No` 即可）；守护进程会通过 D-Bus 在当前获得焦点的输入上下文上切换输入法和激活状态，并在焦点变化时立即恢复，避免延迟到打字过程中才切换。
 
@@ -39,13 +39,13 @@ make install
 
 ```bash
 # 查看当前焦点窗口的上下文
-fcitx5-context-state context
+ime-context-state context
 
 # 查看指定窗口的上下文
-fcitx5-context-state context <window_id>
+ime-context-state context <window_id>
 
 # 查看 fcitx5 状态和已保存上下文
-fcitx5-context-state status
+ime-context-state status
 
 # 服务管理
 systemctl --user status fcitx5-context-state
