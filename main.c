@@ -27,7 +27,7 @@
 #define MAX_WINS 256
 #define MAX_KEYS 1024
 #define KEY_LEN 256
-#define RESTORE_DELAY_MS 100
+#define RESTORE_DELAY_MS 0
 #define IGNORE_AFTER_APPLY_MS 350
 
 static int debug_enabled = 0;

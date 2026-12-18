@@ -33,14 +33,7 @@ make install
 
 `make install` 会把二进制安装到 `~/.local/bin/fcitx5-context-state`，unit 安装到 `~/.config/systemd/user/`，并执行 `systemctl --user enable --now fcitx5-context-state.service`。
 
-需要让 fcitx5 的输入状态在所有输入框间共享（`~/.config/fcitx5/config`）：
-
-```ini
-[Behavior]
-ShareInputState=All
-```
-
-修改后执行 `busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadConfig` 或重启 fcitx5。
+不需要修改 fcitx5 的 `ShareInputState`（保持默认 `No` 即可）；守护进程会通过 D-Bus 在当前获得焦点的输入上下文上切换输入法和激活状态，并在焦点变化时立即恢复，避免延迟到打字过程中才切换。
 
 ## 使用
 
