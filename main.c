@@ -214,7 +214,7 @@ static void win_remove(long long id) {
 
 typedef struct {
     char key[KEY_LEN];
-    int zh;
+    char state[128]; /* "en", "active" (= active_im), or a concrete IME name */
 } KeyState;
 
 static KeyState persist[MAX_KEYS];
@@ -223,24 +223,43 @@ static KeyState memory_keys[MAX_KEYS];
 static int nmem = 0;
 static char state_file[PATH_MAX];
 
-static int map_get(KeyState *m, int n, const char *key, int *zh) {
-    for (int i = 0; i < n; i++) if (strcmp(m[i].key, key) == 0) { *zh = m[i].zh; return 1; }
+static int map_get(KeyState *m, int n, const char *key, char *out, size_t outsz) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(m[i].key, key) == 0) {
+            snprintf(out, outsz, "%s", m[i].state);
+            return 1;
+        }
+    }
     return 0;
 }
 
-static int map_set(KeyState *m, int *pn, const char *key, int zh) {
+static int map_set(KeyState *m, int *pn, const char *key, const char *state) {
     for (int i = 0; i < *pn; i++) {
         if (strcmp(m[i].key, key) == 0) {
-            if (m[i].zh == zh) return 0;
-            m[i].zh = zh;
+            if (strcmp(m[i].state, state) == 0) return 0;
+            snprintf(m[i].state, sizeof(m[i].state), "%s", state);
             return 1;
         }
     }
     if (*pn >= MAX_KEYS) return 0;
     snprintf(m[*pn].key, KEY_LEN, "%s", key);
-    m[*pn].zh = zh;
+    snprintf(m[*pn].state, sizeof(m[*pn].state), "%s", state);
     (*pn)++;
     return 1;
+}
+
+/* Concrete fcitx5 current IM -> canonical state value. */
+static void canonical_state(const char *cur_im, char *out, size_t outsz) {
+    if (strcmp(cur_im, en_im) == 0) snprintf(out, outsz, "en");
+    else if (strcmp(cur_im, active_im) == 0) snprintf(out, outsz, "active");
+    else snprintf(out, outsz, "%s", cur_im);
+}
+
+/* Canonical state value -> concrete fcitx5 input method name. */
+static void resolve_state(const char *state, char *out, size_t outsz) {
+    if (strcmp(state, "en") == 0) snprintf(out, outsz, "%s", en_im);
+    else if (strcmp(state, "active") == 0) snprintf(out, outsz, "%s", active_im);
+    else snprintf(out, outsz, "%s", state);
 }
 
 static void purge_mem_window(long long id) {
@@ -278,14 +297,22 @@ static void load_state(void) {
     json_object *ctx = NULL;
     if (json_object_object_get_ex(root, "contexts", &ctx) && ctx && json_object_is_type(ctx, json_type_object)) {
         json_object_object_foreach(ctx, k, v) {
-            int zh = 0;
+            char st[128] = "en";
             if (json_object_is_type(v, json_type_string)) {
                 const char *s = json_object_get_string(v);
-                zh = (strcmp(s, "zh") == 0 || strcmp(s, "rime") == 0);
+                if (strcmp(s, "zh") == 0 || strcmp(s, "active") == 0) {
+                    snprintf(st, sizeof(st), "active");
+                } else if (strcmp(s, "en") == 0) {
+                    snprintf(st, sizeof(st), "en");
+                } else if (strcmp(s, "rime") == 0 && strcmp(active_im, "rime") == 0) {
+                    snprintf(st, sizeof(st), "active");
+                } else if (s[0]) {
+                    snprintf(st, sizeof(st), "%s", s);
+                }
             } else if (json_object_is_type(v, json_type_boolean)) {
-                zh = json_object_get_boolean(v) ? 1 : 0;
+                snprintf(st, sizeof(st), "%s", json_object_get_boolean(v) ? "active" : "en");
             }
-            map_set(persist, &npersist, k, zh);
+            map_set(persist, &npersist, k, st);
         }
     }
     json_object_put(root);
@@ -294,9 +321,9 @@ static void load_state(void) {
 static void save_state(void) {
     json_object *root = json_object_new_object();
     json_object *ctx = json_object_new_object();
-    json_object_object_add(root, "version", json_object_new_int(1));
+    json_object_object_add(root, "version", json_object_new_int(2));
     for (int i = 0; i < npersist; i++)
-        json_object_object_add(ctx, persist[i].key, json_object_new_string(persist[i].zh ? "zh" : "en"));
+        json_object_object_add(ctx, persist[i].key, json_object_new_string(persist[i].state));
     json_object_object_add(root, "contexts", ctx);
     const char *data = json_object_to_json_string_ext(root, JSON_C_TO_STRING_PRETTY);
     if (!data) { json_object_put(root); return; }
@@ -485,27 +512,35 @@ static int fcitx_owner_changed(void) {
     return changed;
 }
 
-static int fcitx_effective(void) {
+/* Current effective concrete IM: the active IME name when activated, otherwise en_im. */
+static int fcitx_current_im(char *out, size_t outsz) {
     int st = 0;
     char im[128] = "";
     if (dbus_state(&st) < 0) return -1;
     if (dbus_im(im, sizeof(im)) < 0) return -1;
-    if (st == 2 && im[0] && strcmp(im, en_im) != 0) return 1;
+    if (st == 2 && im[0] && strcmp(im, en_im) != 0)
+        snprintf(out, outsz, "%s", im);
+    else
+        snprintf(out, outsz, "%s", en_im);
     return 0;
 }
 
-static int fcitx_apply(int zh) {
-    if (zh) {
-        dbus_set_im(active_im);
-        int st = 0;
-        if (dbus_state(&st) == 0 && st != 2) dbus_noarg("Activate");
-    } else {
+static int fcitx_apply_state(const char *state) {
+    char target[128];
+    resolve_state(state, target, sizeof(target));
+    int target_en = strcmp(target, en_im) == 0;
+    if (target_en) {
         dbus_set_im(en_im);
         int st = 0;
         if (dbus_state(&st) == 0 && st == 2) dbus_noarg("Deactivate");
+    } else {
+        dbus_set_im(target);
+        int st = 0;
+        if (dbus_state(&st) == 0 && st != 2) dbus_noarg("Activate");
     }
-    int eff = fcitx_effective();
-    return (eff == zh) ? 0 : -1;
+    char cur[128] = "";
+    if (fcitx_current_im(cur, sizeof(cur)) != 0) return -1;
+    return strcmp(cur, target) == 0 ? 0 : -1;
 }
 
 /* ---------- niri IPC ---------- */
@@ -838,7 +873,7 @@ static Context cur_ctx;
 static int cur_valid = 0;
 static int ctx_ready = 0;
 static int fcitx_lost = 0;
-static int expected_zh = 0;
+static char expected_im[128] = "";
 static int64_t ctx_deadline = 0;
 static int64_t ignore_until = 0;
 static int restore_attempts = 0;
@@ -895,43 +930,53 @@ static void check_overlay(int64_t now) {
 
 static int restore_context(int64_t now) {
     if (!cur_valid) return 0;
-    int desired = 0, have = 0;
+    char desired[128] = "en";
     if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY) {
-        if (map_get(memory_keys, nmem, cur_ctx.key, &desired)) have = 1;
-        else { desired = 0; have = 1; map_set(memory_keys, &nmem, cur_ctx.key, desired); }
+        if (!map_get(memory_keys, nmem, cur_ctx.key, desired, sizeof(desired))) {
+            snprintf(desired, sizeof(desired), "en");
+            map_set(memory_keys, &nmem, cur_ctx.key, desired);
+        }
     } else {
-        if (map_get(persist, npersist, cur_ctx.key, &desired)) have = 1;
-        else if (map_get(memory_keys, nmem, cur_ctx.key, &desired)) have = 1;
-        else {
-            int eff = fcitx_effective();
-            if (eff < 0) {
+        if (!map_get(persist, npersist, cur_ctx.key, desired, sizeof(desired)) &&
+            !map_get(memory_keys, nmem, cur_ctx.key, desired, sizeof(desired))) {
+            char cur[128] = "";
+            if (fcitx_current_im(cur, sizeof(cur)) != 0) {
                 ctx_deadline = now + 150;
                 return 0;
             }
-            desired = eff;
+            canonical_state(cur, desired, sizeof(desired));
             map_set(persist, &npersist, cur_ctx.key, desired);
             save_state();
-            have = 1;
         }
     }
-    (void)have;
-    int eff = fcitx_effective();
-    if (eff < 0) {
+    char cur[128] = "";
+    if (fcitx_current_im(cur, sizeof(cur)) != 0) {
         ctx_deadline = now + 150;
         return 0;
     }
-    dbg("restore %s -> %s (current %s)", cur_ctx.key, desired ? "zh" : "en", eff ? "zh" : "en");
-    if (eff != desired || force_apply) {
-        fcitx_apply(desired);
+    char target[128];
+    resolve_state(desired, target, sizeof(target));
+    dbg("restore %s -> %s (im=%s current=%s)", cur_ctx.key, desired, target, cur);
+    if (strcmp(cur, target) != 0 || force_apply) {
+        fcitx_apply_state(desired);
         force_apply = 0;
     }
-    int after = fcitx_effective();
-    if (after != desired && restore_attempts < 4) {
+    char after[128] = "";
+    if (fcitx_current_im(after, sizeof(after)) != 0) {
+        ctx_deadline = now + 120;
+        return 0;
+    }
+    if (strcmp(after, target) != 0 && restore_attempts < 4) {
         restore_attempts++;
         ctx_deadline = now + 120;
         return 0;
     }
-    expected_zh = desired;
+    if (strcmp(after, target) != 0) {
+        dbg("restore failed %s -> %s (current=%s)", cur_ctx.key, target, after);
+        snprintf(expected_im, sizeof(expected_im), "%s", after);
+    } else {
+        snprintf(expected_im, sizeof(expected_im), "%s", target);
+    }
     ignore_until = now + IGNORE_AFTER_APPLY_MS;
     ctx_ready = 1;
     fcitx_lost = 0;
@@ -978,8 +1023,8 @@ static void daemon_tick(int64_t now) {
         restore_context(now);
         return;
     }
-    int eff = fcitx_effective();
-    if (eff < 0) {
+    char cur_im[128] = "";
+    if (fcitx_current_im(cur_im, sizeof(cur_im)) != 0) {
         fcitx_lost = 1;
         return;
     }
@@ -995,11 +1040,13 @@ static void daemon_tick(int64_t now) {
     char ic[80] = "";
     int icrc = fcitx_focused_ic(ic, sizeof(ic));
     if (icrc == 0 && strcmp(ic, expected_ic) != 0) {
-        dbg("focused IC changed (%s -> %s), state %s", expected_ic, ic, eff ? "zh" : "en");
+        dbg("focused IC changed (%s -> %s), current im=%s", expected_ic, ic, cur_im);
         snprintf(expected_ic, sizeof(expected_ic), "%s", ic);
-        if (eff != expected_zh && expected_zh && !eff) {
+        if (strcmp(cur_im, expected_im) != 0 &&
+            strcmp(expected_im, en_im) != 0 &&
+            strcmp(cur_im, en_im) == 0) {
             /* A newly focused app/text field starts inactive (English) even
-             * though this context wants Chinese: apply the saved state again. */
+             * though this context wants an active IME: apply the saved state again. */
             ctx_ready = 0;
             restore_attempts = 0;
             ctx_deadline = now;
@@ -1008,15 +1055,17 @@ static void daemon_tick(int64_t now) {
         }
     }
     if (now <= ignore_until) return;
-    if (eff != expected_zh) {
-        dbg("user toggled %s -> %s", cur_ctx.key, eff ? "zh" : "en");
+    if (strcmp(cur_im, expected_im) != 0) {
+        char st[128];
+        canonical_state(cur_im, st, sizeof(st));
+        dbg("user toggled %s -> %s (im=%s)", cur_ctx.key, st, cur_im);
         if (cur_ctx.kind == CTX_SHELL || cur_ctx.kind == CTX_OVERLAY)
-            map_set(memory_keys, &nmem, cur_ctx.key, eff);
+            map_set(memory_keys, &nmem, cur_ctx.key, st);
         else {
-            map_set(persist, &npersist, cur_ctx.key, eff);
+            map_set(persist, &npersist, cur_ctx.key, st);
             save_state();
         }
-        expected_zh = eff;
+        snprintf(expected_im, sizeof(expected_im), "%s", cur_im);
     }
 }
 
@@ -1212,9 +1261,14 @@ static int cmd_status(void) {
     reload_config();
     load_state();
     printf("config=%s active_im=%s en_im=%s\n", config_file, active_im, en_im);
-    printf("fcitx5 effective=%d (1=zh,0=en)\n", fcitx_effective());
+    char cur_im[128] = "";
+    if (fcitx_current_im(cur_im, sizeof(cur_im)) == 0)
+        printf("fcitx5 current=%s effective=%s\n", cur_im,
+               strcmp(cur_im, en_im) == 0 ? "en" : "on");
+    else
+        printf("fcitx5 unavailable\n");
     printf("saved contexts (%d):\n", npersist);
-    for (int i = 0; i < npersist; i++) printf("  %s = %s\n", persist[i].key, persist[i].zh ? "zh" : "en");
+    for (int i = 0; i < npersist; i++) printf("  %s = %s\n", persist[i].key, persist[i].state);
     return 0;
 }
 

@@ -2,8 +2,10 @@
 # Values are input method names from ~/.config/fcitx5/profile.
 # Changes are picked up automatically within about 0.5s without restarting.
 
-# Non-English/active input method (Chinese, Japanese, Korean, etc.),
+# Default non-English input method (Chinese, Japanese, Korean, etc.),
 # e.g. rime, mozc, fcitx5-pinyin-zhwiki...
+# This is only the default for contexts that have no specific IME remembered;
+# selecting another IME in an app saves that exact IME for the app.
 # If omitted or commented, it is auto-detected from the fcitx5 profile
 # ([Groups/0] DefaultIM, or the first non-keyboard item).
 #active_im=rime
