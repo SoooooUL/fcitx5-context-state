@@ -1,5 +1,7 @@
 # fcitx5-context-state
 
+> **已归档 / Archived**：本项目的实验阶段已结束，不再维护或更新。代码保留仅供查阅。
+
 在 [niri](https://github.com/YaLTeR/niri) + fcitx5 下按“上下文”记住输入法状态，并在切换回来或下次打开时恢复。支持单个或多个输入法（中文 Rime、日文 Mozc 等）以及英文状态。
 
 fcitx5 自带的 `ShareInputState` 只在程序存活期间有效，程序退出后状态就丢失；本守护进程通过 niri IPC 获取焦点窗口和进程树，通过 fcitx5 的 D-Bus `Controller1` 接口保存/恢复输入法状态。
